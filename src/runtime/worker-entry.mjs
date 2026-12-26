@@ -26,6 +26,19 @@ function rejectPendingCapsForInvoke(invokeId, reason) {
   }
 }
 
+/**
+ * Drop pending cap_req entries when an invocation finishes normally without rejecting them,
+ * so fire-and-forget (unawaited) `cap.call(...)` promises never trigger unhandled rejections
+ * that crash the Worker Thread.
+ */
+function clearPendingCapsForInvoke(invokeId) {
+  for (const [callId, entry] of pendingCaps.entries()) {
+    if (entry.invokeId === invokeId) {
+      pendingCaps.delete(callId);
+    }
+  }
+}
+
 function makeCapProxy(moduleId, sessionId, invokeId, invokeIsShadow, signal) {
   return Object.freeze({
     genId,
@@ -137,7 +150,7 @@ parentPort.on("message", async (msg) => {
       });
     } finally {
       activeAborts.delete(invokeId);
-      rejectPendingCapsForInvoke(invokeId, "Invocation ended");
+      clearPendingCapsForInvoke(invokeId);
     }
   }
 });

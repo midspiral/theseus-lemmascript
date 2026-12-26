@@ -36,6 +36,8 @@ export type HostCapHandler = (
 interface PendingInvocation {
   invokeId: number;
   genId: number;
+  /** Frozen shadow mode captured when this invocation was created (never mutated on promotion). */
+  isShadow: boolean;
   parentInvokeId?: number;
   children: Set<number>;
   fenced: boolean;
@@ -166,7 +168,9 @@ export class WorkerThreadRuntime {
           void this.capHandler(
             {
               genId,
-              isShadow: slot.isShadow,
+              // Use the invocation's frozen `isShadow` (never live `slot.isShadow`) so a child
+              // started during shadow mode can never gain live-mode host access after promotion.
+              isShadow: inv.isShadow,
               invokeId,
               signal: inv.hostAbort.signal,
             },
@@ -232,12 +236,17 @@ export class WorkerThreadRuntime {
     return bootPromise;
   }
 
-  /** Promote a live shadow worker to serving live traffic (flips isShadow flag in host capability gate). */
+  /**
+   * Promote a live shadow worker to serving live traffic.
+   * Immediately fences & cancels any remaining shadow-mode invocations before flipping
+   * `slot.isShadow = false` so no shadow task can outlive shadow verification into live mode.
+   */
   promoteToLive(genId: number): void {
     const slot = this.slots.get(genId);
     if (!slot || slot.terminated) {
       throw new Error(`Cannot promote missing or terminated worker for generation ${genId}`);
     }
+    this.cancelGenerationInvocations(genId, "Shadow phase ended");
     slot.isShadow = false;
   }
 
@@ -304,9 +313,14 @@ export class WorkerThreadRuntime {
 
     let entry!: PendingInvocation;
     const promise = new Promise<SymbolicCallOutcome<T>>((resolve) => {
+      const parentEntry =
+        params.parentInvokeId !== undefined ? this.invocations.get(params.parentInvokeId) : undefined;
+      // Freeze shadow mode at creation time; children of a shadow invocation stay shadow forever.
+      const invokeIsShadow = slot.isShadow || Boolean(parentEntry?.isShadow);
       entry = {
         invokeId,
         genId,
+        isShadow: invokeIsShadow,
         parentInvokeId: params.parentInvokeId,
         children: new Set(),
         fenced: false,
@@ -317,9 +331,8 @@ export class WorkerThreadRuntime {
         abortGraceMs,
       };
 
-      if (params.parentInvokeId !== undefined) {
-        const parent = this.invocations.get(params.parentInvokeId);
-        parent?.children.add(invokeId);
+      if (parentEntry) {
+        parentEntry.children.add(invokeId);
       }
 
       if (params.timeoutMs && params.timeoutMs > 0) {
@@ -339,7 +352,7 @@ export class WorkerThreadRuntime {
         payload: params.payload,
         sessionId: params.sessionId,
         genId,
-        isShadow: slot.isShadow,
+        isShadow: invokeIsShadow,
       });
     });
 
@@ -418,6 +431,15 @@ export class WorkerThreadRuntime {
       entry.graceTimer = undefined;
     }
     const slot = this.slots.get(entry.genId);
+    // Structured concurrency: when a parent invocation settles (including early exit via Promise.race),
+    // immediately fence and cancel all outstanding descendant invocations so no orphan child can outlive
+    // its parent, survive cancellation/timeout, or leak shadow work past promotion.
+    const childReason = entry.fenced ? entry.abortReason : "Parent invocation ended";
+    for (const childId of [...entry.children]) {
+      this.cancelInvocationTree(childId, childReason);
+    }
+    entry.children.clear();
+    slot?.fencedInvokes.add(entry.invokeId);
     slot?.pending.delete(entry.invokeId);
     this.invocations.delete(entry.invokeId);
     if (entry.parentInvokeId !== undefined) {

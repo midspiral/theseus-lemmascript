@@ -105,6 +105,35 @@ function toModuleSpecs(blueprint: GenerationBlueprint): ModuleSpec[] {
   }));
 }
 
+/** Race an async operation against an AbortSignal so hung shadow runners cannot wedge `swap`. */
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (!signal) {
+    return { aborted: false, value: await promise };
+  }
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return { aborted: true };
+  }
+  let onAbort!: () => void;
+  const abortPromise = new Promise<{ aborted: true }>((resolve) => {
+    onAbort = () => resolve({ aborted: true });
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const wrapped = promise.then((value) => ({ aborted: false as const, value }));
+    const result = await Promise.race([wrapped, abortPromise]);
+    if (result.aborted) {
+      promise.catch(() => {});
+    }
+    return result;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * Protected Control Plane ("Vessel") of Theseus.
  *
@@ -872,11 +901,17 @@ export class Vessel {
       this.beginShadow(candId);
 
       if (this.useWorkers) {
-        const boot = await this.workers.spawnGeneration(candId, params.blueprint, {
-          isShadow: true,
-          bootTimeoutMs: this.bootTimeoutMs,
-        });
-        if (params.abortSignal?.aborted) return await abortedOutcome("during candidate boot");
+        const bootRaced = await raceWithAbort(
+          this.workers.spawnGeneration(candId, params.blueprint, {
+            isShadow: true,
+            bootTimeoutMs: this.bootTimeoutMs,
+          }),
+          params.abortSignal,
+        );
+        if (bootRaced.aborted || params.abortSignal?.aborted) {
+          return await abortedOutcome("during candidate boot");
+        }
+        const boot = bootRaced.value;
         if (!boot.ok) {
           await cleanupCandidate();
           return { ok: false, genId: candId, stage: "boot_failed", reason: boot.error };
@@ -886,11 +921,16 @@ export class Vessel {
       if (params.abortSignal?.aborted) return await abortedOutcome("before shadow verification");
 
       // Host shadowRunner ALWAYS runs (cannot be disabled by agent-supplied shadowCheck).
-      // Each verifier runs against a fresh isolated clone of live session cells.
+      // Each verifier runs against a fresh isolated clone of live session cells, and any
+      // leftover shadow invocations are fenced immediately after each verifier finishes.
       if (this.shadowRunner) {
         this.shadowCells.set(candId, this.log.cloneCellsForShadow());
-        const hostRes = await this.shadowRunner(this, candId);
-        if (params.abortSignal?.aborted) return await abortedOutcome("during host shadow verification");
+        const hostRaced = await raceWithAbort(this.shadowRunner(this, candId), params.abortSignal);
+        this.workers.cancelGenerationInvocations(candId, "Host shadow verification ended");
+        if (hostRaced.aborted || params.abortSignal?.aborted) {
+          return await abortedOutcome("during host shadow verification");
+        }
+        const hostRes = hostRaced.value;
         if (!hostRes.ok) {
           await cleanupCandidate();
           return {
@@ -904,8 +944,12 @@ export class Vessel {
 
       if (params.shadowTest) {
         this.shadowCells.set(candId, this.log.cloneCellsForShadow());
-        const callerRes = await params.shadowTest(this, candId);
-        if (params.abortSignal?.aborted) return await abortedOutcome("during shadow test");
+        const callerRaced = await raceWithAbort(params.shadowTest(this, candId), params.abortSignal);
+        this.workers.cancelGenerationInvocations(candId, "Shadow test ended");
+        if (callerRaced.aborted || params.abortSignal?.aborted) {
+          return await abortedOutcome("during shadow test");
+        }
+        const callerRes = callerRaced.value;
         if (!callerRes.ok) {
           await cleanupCandidate();
           return {
@@ -919,8 +963,15 @@ export class Vessel {
 
       if (params.shadowCheck) {
         this.shadowCells.set(candId, this.log.cloneCellsForShadow());
-        const checkRes = await this.runShadowCheck(candId, params.shadowCheck, params.abortSignal);
-        if (params.abortSignal?.aborted) return await abortedOutcome("during shadow check");
+        const checkRaced = await raceWithAbort(
+          this.runShadowCheck(candId, params.shadowCheck, params.abortSignal),
+          params.abortSignal,
+        );
+        this.workers.cancelGenerationInvocations(candId, "Shadow check ended");
+        if (checkRaced.aborted || params.abortSignal?.aborted) {
+          return await abortedOutcome("during shadow check");
+        }
+        const checkRes = checkRaced.value;
         if (!checkRes.ok) {
           await cleanupCandidate();
           return {
@@ -1005,7 +1056,8 @@ export class Vessel {
           const cellName = String(req.args.cellName);
           if (isShadow) {
             const map = this.shadowCells.get(genId);
-            const val = map?.get(`${sessionId}:${cellName}`);
+            if (!map) return { callId: req.callId, ok: false, error: "Shadow session cells closed" };
+            const val = map.get(`${sessionId}:${cellName}`);
             return { callId: req.callId, ok: true, value: val === undefined ? null : structuredClone(val) };
           }
           const val = this.log.readCell(sessionId, cellName);
@@ -1019,7 +1071,8 @@ export class Vessel {
           const cellName = String(req.args.cellName);
           if (isShadow) {
             const map = this.shadowCells.get(genId);
-            map?.set(`${sessionId}:${cellName}`, structuredClone(req.args.value));
+            if (!map) return { callId: req.callId, ok: false, error: "Shadow session cells closed" };
+            map.set(`${sessionId}:${cellName}`, structuredClone(req.args.value));
             return { callId: req.callId, ok: true, value: true };
           }
           this.log.writeCell(sessionId, cellName, req.args.value, genId);

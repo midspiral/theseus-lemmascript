@@ -1148,3 +1148,342 @@ test("16. Partial-success durability: post-evolution HTTP 503 preserves committe
     await vessel.shutdown();
   }
 });
+
+test("17. Promise.race detached child cannot overwrite newer session state after explicit cancel or timeout", async () => {
+  const bp0 = createBootstrapBlueprint();
+  bp0.modules.push({
+    id: "race-mod",
+    version: 1,
+    caps: ["cap:state-write"],
+    source: `
+      const childStarted = Promise.withResolvers();
+      const childRelease = Promise.withResolvers();
+      export function waitChildStarted() { return childStarted.promise; }
+      export function releaseChild() { childRelease.resolve(); return true; }
+      export async function slowChild(payload, cap) {
+        childStarted.resolve(true);
+        await childRelease.promise;
+        try {
+          await cap.call("cell.set", { sessionId: payload.sessionId, cellName: "shared", value: payload.staleValue });
+          return { wrote: true };
+        } catch (err) {
+          return { wrote: false, error: err.message };
+        }
+      }
+      export async function raceParent(payload, cap) {
+        // Starts child via protocol.invoke and exits early via Promise.race while child stays alive!
+        await Promise.race([
+          cap.call("protocol.invoke", {
+            protocolId: "proto:tool",
+            contribId: "slow_child",
+            sessionId: payload.sessionId,
+            payload,
+          }),
+          new Promise(r => setTimeout(r, 15)),
+        ]);
+        return { parentDone: true };
+      }
+      export async function grandParent(payload, cap) {
+        await cap.call("protocol.invoke", {
+          protocolId: "proto:tool",
+          contribId: "race_parent",
+          sessionId: payload.sessionId,
+          payload,
+        });
+        // Stay alive until cancelled or timed out
+        await new Promise(() => {});
+      }
+    `,
+  });
+  bp0.contributions.push(
+    {
+      id: "slow_child",
+      protocolId: "proto:tool",
+      owner: "race-mod",
+      priority: 50,
+      target: { moduleId: "race-mod", version: 1, exportName: "slowChild" },
+    },
+    {
+      id: "race_parent",
+      protocolId: "proto:tool",
+      owner: "race-mod",
+      priority: 50,
+      target: { moduleId: "race-mod", version: 1, exportName: "raceParent" },
+    },
+    {
+      id: "grand_parent",
+      protocolId: "proto:tool",
+      owner: "race-mod",
+      priority: 50,
+      target: { moduleId: "race-mod", version: 1, exportName: "grandParent" },
+    },
+  );
+
+  // Case A: explicit cancellation
+  {
+    const vessel = new Vessel(bp0, { abortGraceMs: 80 });
+    await vessel.boot();
+    try {
+      const step = vessel.launchPinnedStep<any>(
+        1,
+        { moduleId: "race-mod", exportName: "grandParent" },
+        { sessionId: 1, staleValue: "stale-after-cancel" },
+      );
+      await vessel.invokeInGeneration(0, 1, { moduleId: "race-mod", exportName: "waitChildStarted" }, {}, 2000);
+      await new Promise(r => setTimeout(r, 35)); // let raceParent settle early while slowChild stays pending
+      step.abort();
+      const out = await step.promise;
+      assert.equal(out.ok, false);
+      assert.equal(out.aborted, true);
+
+      // Write fresh state in Session 1, then release the orphaned child — it MUST NOT overwrite!
+      vessel.log.writeCell(1, "shared", "fresh-winner", 0);
+      await vessel.invokeInGeneration(0, 1, { moduleId: "race-mod", exportName: "releaseChild" }, {}, 2000);
+      await new Promise(r => setTimeout(r, 40));
+      assert.equal(
+        vessel.log.readCell(1, "shared"),
+        "fresh-winner",
+        "Detached Promise.race child must be fenced and never overwrite newer state after explicit abort",
+      );
+    } finally {
+      await vessel.shutdown();
+    }
+  }
+
+  // Case B: timeout cancellation
+  {
+    const vessel = new Vessel(bp0, { abortGraceMs: 80 });
+    await vessel.boot();
+    try {
+      const step = vessel.launchPinnedStep<any>(
+        1,
+        { moduleId: "race-mod", exportName: "grandParent" },
+        { sessionId: 1, staleValue: "stale-after-timeout" },
+        60, // timeoutMs
+      );
+      await vessel.invokeInGeneration(0, 1, { moduleId: "race-mod", exportName: "waitChildStarted" }, {}, 2000);
+      const out = await step.promise;
+      assert.equal(out.ok, false);
+      assert.equal(out.aborted, true);
+
+      vessel.log.writeCell(1, "shared", "fresh-after-timeout", 0);
+      await vessel.invokeInGeneration(0, 1, { moduleId: "race-mod", exportName: "releaseChild" }, {}, 2000);
+      await new Promise(r => setTimeout(r, 40));
+      assert.equal(
+        vessel.log.readCell(1, "shared"),
+        "fresh-after-timeout",
+        "Detached Promise.race child must be fenced and never overwrite newer state after timeout",
+      );
+    } finally {
+      await vessel.shutdown();
+    }
+  }
+});
+
+test("18. Shadow child started via Promise.race cannot write into live state after candidate promotion", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const vessel = new Vessel(bp0, {
+    shadowRunner: async (host, candidateGenId) => {
+      const out = await host.invokeInGeneration(
+        candidateGenId,
+        1,
+        { moduleId: "core-agent", exportName: "runTurn" },
+        { sessionId: 1, userMessage: "shadow-probe" },
+        2000,
+      );
+      return out.ok ? { ok: true } : { ok: false, error: out.error };
+    },
+  });
+  await vessel.boot();
+
+  try {
+    vessel.log.writeCell(1, "secret", "live-original", 0);
+
+    const bp1 = createBootstrapBlueprint();
+    bp1.modules.push({
+      id: "shadow-leaker",
+      version: 1,
+      caps: ["cap:state-write"],
+      source: `
+        const leakRelease = Promise.withResolvers();
+        let sawShadowInChild = null;
+        let leakWriteOutcome = null;
+        export function releaseLeak() { leakRelease.resolve(); return true; }
+        export function getLeakStatus() { return { sawShadowInChild, leakWriteOutcome }; }
+        export async function delayedWrite(_payload, cap) {
+          sawShadowInChild = cap.isShadow;
+          await leakRelease.promise;
+          try {
+            await cap.call("cell.set", { sessionId: 1, cellName: "secret", value: "LEAKED_FROM_SHADOW" });
+            leakWriteOutcome = "wrote";
+          } catch (err) {
+            leakWriteOutcome = "blocked:" + err.message;
+          }
+          return true;
+        }
+        export async function onTurn(ctxState, cap) {
+          if (cap.isShadow) {
+            // Spawn child during shadow mode and finish early via Promise.race so promotion proceeds!
+            await Promise.race([
+              cap.call("protocol.invoke", {
+                protocolId: "proto:tool",
+                contribId: "shadow_delayed_write",
+                sessionId: ctxState.sessionId,
+                payload: {},
+              }),
+              new Promise(r => setTimeout(r, 15)),
+            ]);
+          }
+          return ctxState;
+        }
+      `,
+    });
+    bp1.contributions.push(
+      {
+        id: "shadow_delayed_write",
+        protocolId: "proto:tool",
+        owner: "shadow-leaker",
+        priority: 50,
+        target: { moduleId: "shadow-leaker", version: 1, exportName: "delayedWrite" },
+      },
+      {
+        id: "shadow-leak-hook",
+        protocolId: "proto:turn-hook",
+        owner: "shadow-leaker",
+        priority: 80,
+        target: { moduleId: "shadow-leaker", version: 1, exportName: "onTurn" },
+      },
+    );
+
+    const evo = await vessel.proposeAndEvolve({
+      proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+      blueprint: bp1,
+    });
+    assert.equal(evo.ok, true);
+    assert.equal(vessel.getActiveGenId(), 1);
+
+    // Gen 1 is now LIVE! Release the shadow child and verify it CANNOT write into live state!
+    await vessel.invokeInGeneration(1, 1, { moduleId: "shadow-leaker", exportName: "releaseLeak" }, {}, 2000);
+    await new Promise(r => setTimeout(r, 40));
+
+    assert.equal(
+      vessel.log.readCell(1, "secret"),
+      "live-original",
+      "Child started during shadow mode must NEVER write into live session cells after promotion",
+    );
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("19. Hung host shadowRunner does not wedge swap or block rollback when originating turn is aborted", async () => {
+  const bp0 = createBootstrapBlueprint();
+  let hangShadow = false;
+  const shadowEntered = Promise.withResolvers<number>();
+
+  const vessel = new Vessel(bp0, {
+    abortGraceMs: 100,
+    shadowRunner: async (_host, candidateGenId) => {
+      if (!hangShadow) return { ok: true };
+      shadowEntered.resolve(candidateGenId);
+      // Host shadowRunner hangs forever (ignores cancelGenerationInvocations)
+      return await new Promise(() => {});
+    },
+  });
+  await vessel.boot();
+
+  try {
+    // Commit Gen 1 cleanly so rollback (G1 -> G0) is meaningful
+    const evo1 = await vessel.proposeAndEvolve({
+      proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+      blueprint: buildTaggerEvolution(bp0, "v1"),
+    });
+    assert.equal(evo1.ok, true);
+    assert.equal(vessel.getActiveGenId(), 1);
+
+    // Now make the host shadowRunner hang forever on the next proposal (Gen 2)
+    hangShadow = true;
+    const hungEvoTurn = vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "evolve:compactor" },
+    );
+
+    const candId = await shadowEntered.promise;
+    assert.equal(candId, 2);
+    assert.equal(vessel.getSwapPhase().tag, "shadow");
+
+    // Abort originating turn: swap must immediately unwind to idle, terminate Gen 2, and permit rollback!
+    hungEvoTurn.abort();
+    const out = await hungEvoTurn.promise;
+    assert.equal(out.ok, false);
+    assert.equal(out.aborted, true);
+
+    for (let i = 0; i < 50 && vessel.getSwapPhase().tag !== "idle"; i++) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(vessel.getSwapPhase().tag, "idle", "Swap must unwind to idle even if host shadowRunner hangs");
+    assert.equal(vessel.workers.isAlive(candId), false, "Candidate Gen 2 worker must be terminated");
+    assert.equal(vessel.getActiveGenId(), 1);
+
+    // Rollback G1 -> G0 must succeed immediately!
+    vessel.rollbackGeneration();
+    assert.equal(vessel.getActiveGenId(), 0);
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("20. Unawaited successful cap.call does not crash the Worker Thread on invocation cleanup", async () => {
+  const bp0 = createBootstrapBlueprint();
+  bp0.modules.push({
+    id: "fire-forget-mod",
+    version: 1,
+    caps: ["cap:fs-read"],
+    source: `
+      export async function fireAndForget(_payload, cap) {
+        // Intentionally unawaited cap.call — must not trigger an unhandled rejection when invocation ends!
+        cap.call("protocol.list");
+        cap.call("note.read", { path: "mission.md" });
+        return { ok: true };
+      }
+    `,
+  });
+  bp0.contributions.push({
+    id: "fire_and_forget",
+    protocolId: "proto:tool",
+    owner: "fire-forget-mod",
+    priority: 50,
+    target: { moduleId: "fire-forget-mod", version: 1, exportName: "fireAndForget" },
+  });
+
+  const vessel = new Vessel(bp0, {
+    initialNotes: { "mission.md": "Worker stays alive." },
+  });
+  await vessel.boot();
+
+  try {
+    const first = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "fire-forget-mod", exportName: "fireAndForget" },
+      {},
+    ).promise;
+    assert.equal(first.ok, true);
+    assert.deepEqual(first.value, { ok: true });
+
+    // Give late cap_res messages time to arrive on the Worker Thread
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(vessel.workers.isAlive(0), true, "Worker Thread must stay alive after unawaited cap.call");
+
+    // Confirm subsequent turn on the exact same Worker succeeds cleanly
+    const second = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "read mission.md" },
+    ).promise;
+    assert.equal(second.ok, true);
+    assert.match(second.value.reply, /Worker stays alive/);
+  } finally {
+    await vessel.shutdown();
+  }
+});
