@@ -61,6 +61,8 @@ const stages = {
     run("quint", ["typecheck", "specs/keel.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_no_rcu.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_escalation.qnt"]);
+    run("quint", ["typecheck", "specs/keel_bug_async_reclaim.qnt"]);
+    run("quint", ["typecheck", "specs/keel_bug_session_race.qnt"]);
     run("quint", [
       "run",
       "specs/keel.qnt",
@@ -91,6 +93,26 @@ const stages = {
       "--max-steps=20",
       "--verbosity=0",
     ]);
+    runExpectFail("async-reclaim-sim", "quint", [
+      "run",
+      "specs/keel_bug_async_reclaim.qnt",
+      "--backend=typescript",
+      "--main=keel_bug_async_reclaim",
+      "--invariant=UnbrickableRollbackInv",
+      "--max-samples=300",
+      "--max-steps=25",
+      "--verbosity=0",
+    ]);
+    runExpectFail("session-race-sim", "quint", [
+      "run",
+      "specs/keel_bug_session_race.qnt",
+      "--backend=typescript",
+      "--main=keel_bug_session_race",
+      "--invariant=SessionExclusionInv",
+      "--max-samples=200",
+      "--max-steps=15",
+      "--verbosity=0",
+    ]);
   },
 
   tlc() {
@@ -111,6 +133,22 @@ const stages = {
       "--invariant=CommittedSoundInv",
       "--verifier=tlc",
     ]);
+    runExpectFail("async-reclaim-tlc", "node", [
+      LQ,
+      "verify",
+      "specs/keel_bug_async_reclaim.qnt",
+      "--main=keel_bug_async_reclaim",
+      "--invariant=UnbrickableRollbackInv",
+      "--verifier=tlc",
+    ]);
+    runExpectFail("session-race-tlc", "node", [
+      LQ,
+      "verify",
+      "specs/keel_bug_session_race.qnt",
+      "--main=keel_bug_session_race",
+      "--invariant=SessionExclusionInv",
+      "--verifier=tlc",
+    ]);
   },
 
   mutate() {
@@ -121,7 +159,7 @@ const stages = {
       "--spec=specs/keel.qnt",
       "--main=keel",
       "--invariant=KeelSafety",
-      "--fn=canProposeCaps,canStageGeneration,canBeginShadow,canCommitGeneration,canTerminateGeneration",
+      "--fn=canProposeCaps,canStageGeneration,canBeginShadow,canCommitGeneration,canUseAsRollbackAnchor,canStartStep,canBeginTerminateGeneration,canCompleteTerminateGeneration",
       "--mode=simulate",
       "--max-samples=300",
       "--max-steps=30",
@@ -135,7 +173,7 @@ const stages = {
   },
 
   e2e() {
-    run("node", ["--test", "tests/vessel_e2e.spec.ts"]);
+    run("node", ["--test", "tests/vessel_e2e.spec.ts", "tests/theseus-c87fd6d.test.mjs"]);
   },
 
   demo() {

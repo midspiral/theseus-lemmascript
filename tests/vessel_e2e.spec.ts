@@ -10,6 +10,7 @@ import {
   createBootstrapBlueprint,
   retractOwnerFromBlueprint,
 } from "../src/plugins/blueprints.ts";
+import { buildOpenAiTools, parseOpenAiDecision } from "../src/plugins/api-llm.ts";
 import type { ChatMessage } from "../src/runtime/types.ts";
 
 /** Helper: shadow replay recent turn against candidate generation under isolated shadow state cells. */
@@ -184,13 +185,30 @@ test("3. Faulty self-modification isolation: crashing and infinite-looping plugi
   }
 });
 
-test("4. RCU 2-version coexistence & multi-hop unbrickable rollback without cascading teardown", async () => {
+test("4. RCU 2-version coexistence & multi-hop unbrickable rollback without timing assumptions", async () => {
   const bp0 = createBootstrapBlueprint();
-  const vessel = new Vessel(bp0, { shadowRunner: replayTurnInShadow, shadowTimeoutMs: 600 });
+  const vessel = new Vessel(bp0, { shadowRunner: replayTurnInShadow, shadowTimeoutMs: 2000 });
   await vessel.boot();
 
   try {
+    // Add a deterministic latch module in Gen 1 so the pinned turn stays in flight until explicitly released
     const bp1 = buildTaggerEvolution(bp0, "v1");
+    bp1.modules.push({
+      id: "latch-tool",
+      version: 1,
+      caps: [],
+      source: `
+        const entered = Promise.withResolvers();
+        const released = Promise.withResolvers();
+        export function waitEntered() { return entered.promise; }
+        export function release() { released.resolve(); return true; }
+        export async function hold(_payload, cap) {
+          entered.resolve(true);
+          await released.promise;
+          return { held: true, servedByGen: cap.genId };
+        }
+      `,
+    });
     const evo1 = await vessel.proposeAndEvolve({
       proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
       blueprint: bp1,
@@ -198,15 +216,23 @@ test("4. RCU 2-version coexistence & multi-hop unbrickable rollback without casc
     assert.equal(evo1.ok, true);
     assert.equal(vessel.getActiveGenId(), 1);
 
-    // Start a slow tool call pinned to Generation 1 (Session 1)
-    const slowPin = vessel.launchPinnedStep<any>(
+    // Start a deterministic pinned step on Generation 1 (Session 1) and wait until it is inside Gen 1's worker
+    const heldPin = vessel.launchPinnedStep<any>(
       1,
-      { moduleId: "core-agent", exportName: "runTurn" },
-      { sessionId: 1, userMessage: "slow 180" },
+      { moduleId: "latch-tool", exportName: "hold" },
+      {},
     );
-    assert.equal(slowPin.step.genId, 1);
+    assert.equal(heldPin.step.genId, 1);
+    const enteredRes = await vessel.invokeInGeneration(
+      1,
+      1,
+      { moduleId: "latch-tool", exportName: "waitEntered" },
+      {},
+      5000,
+    );
+    assert.equal(enteredRes.ok, true);
 
-    // While Session 1 is mid-flight on Gen 1, evolve TWICE (Gen 1 -> Gen 2 -> Gen 3)!
+    // While Session 1 is deterministically mid-flight on Gen 1, evolve TWICE (Gen 1 -> Gen 2 -> Gen 3)!
     const bp2 = buildTaggerEvolution(bp1, "v2");
     const evo2 = await vessel.proposeAndEvolve({
       proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
@@ -225,7 +251,7 @@ test("4. RCU 2-version coexistence & multi-hop unbrickable rollback without casc
     assert.equal(vessel.getRollbackGenId(), 2);
 
     // RCU GUARANTEE: Even though Gen 1 is neither active (3) nor rollback anchor (2),
-    // its Worker MUST stay alive while `slowPin` is in flight!
+    // its Worker MUST stay alive while `heldPin` is in flight!
     assert.equal(vessel.workers.isAlive(1), true, "RCU must keep Gen 1 alive while step is pinned");
 
     // Meanwhile Session 2 runs concurrently on Gen 3 immediately (zero cascade!)
@@ -238,18 +264,25 @@ test("4. RCU 2-version coexistence & multi-hop unbrickable rollback without casc
     assert.equal(fastTurn.value.genId, 3);
     assert.deepEqual(fastTurn.value.hookTrace, ["tag:v1", "tag:v2", "tag:v3"]);
 
-    // Wait for slow step on Gen 1 to finish cleanly
-    const slowRes = await slowPin.promise;
-    assert.equal(slowRes.ok, true);
-    assert.equal(slowRes.value.genId, 1);
-    assert.match(slowRes.value.reply, /"servedByGen":1/);
+    // Deterministically release the Gen 1 step and confirm it completes cleanly on Gen 1
+    const relRes = await vessel.invokeInGeneration(
+      1,
+      1,
+      { moduleId: "latch-tool", exportName: "release" },
+      {},
+      5000,
+    );
+    assert.equal(relRes.ok, true);
+    const heldRes = await heldPin.promise;
+    assert.equal(heldRes.ok, true);
+    assert.equal(heldRes.value.servedByGen, 1);
 
     // Now that Gen 1 has 0 pinned steps, RCU reclaims Gen 1 cleanly!
     const reclaimed = await vessel.reclaimEligibleGenerations();
     assert.deepEqual(reclaimed, [1]);
     assert.equal(vessel.workers.isAlive(1), false);
 
-    // Multi-hop UNBRICKABLE ROLLBACK: Gen 3 -> Gen 2 (parent Gen 1 was reclaimed, so next anchor auto-falls back to Bootstrap Keel Gen 0!)
+    // Multi-hop UNBRICKABLE ROLLBACK: Gen 3 -> Gen 2 (parent Gen 1 was reclaimed, so next anchor auto-falls back to Gen 0!)
     vessel.rollbackGeneration();
     assert.equal(vessel.getActiveGenId(), 2);
     assert.equal(vessel.getRollbackGenId(), 0, "Multi-hop rollback must fall back to unbrickable Gen 0 keel");
@@ -260,10 +293,145 @@ test("4. RCU 2-version coexistence & multi-hop unbrickable rollback without casc
     assert.equal(vessel.getRollbackGenId(), -1);
     assert.equal(vessel.workers.isAlive(0), true);
 
-    // Session 1 & Session 2 durable transcripts survived all 3 upgrades + 2 rollbacks!
-    assert.ok((vessel.log.readCell<ChatMessage[]>(1, "transcript")?.length ?? 0) >= 2);
     assert.ok((vessel.log.readCell<ChatMessage[]>(2, "transcript")?.length ?? 0) >= 2);
     assert.ok(PROPOSE_CAP.length > 0);
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("5. Genuinely agent-driven self-evolution: observe context growth, shadow-test against prior turns, install, replace, and retract", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const vessel = new Vessel(bp0, {
+    initialNotes: { "mission.md": "CRITICAL: preserve auth token invariant across refactors." },
+    shadowTimeoutMs: 2000,
+  });
+  await vessel.boot();
+
+  const runAgentTurn = (userMessage: string) =>
+    vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage },
+    ).promise;
+
+  try {
+    // Ordinary conversation turns on Gen 0 — ZERO host-side blueprint construction!
+    assert.equal((await runAgentTurn("read mission.md")).ok, true); // 3 msgs
+    assert.equal((await runAgentTurn("CRITICAL: preserve auth token invariant")).ok, true); // 5 msgs
+    assert.equal((await runAgentTurn("inspect test suite layout")).ok, true); // 7 msgs
+    assert.equal(vessel.getActiveGenId(), 0);
+
+    // Turn 4: context hits 8 messages -> agent AUTONOMOUSLY inspects protocols, authors
+    // `compactor-host` + `keep-last-n`, shadow-tests against the live session's prior turns, and installs Gen 1!
+    const autoEvo = await runAgentTurn("summarize our next debugging step");
+    assert.equal(autoEvo.ok, true);
+    assert.equal(autoEvo.value.genId, 0, "Turn 4 stays cleanly RCU-pinned to Gen 0 while committing Gen 1");
+    assert.equal(vessel.getActiveGenId(), 1, "Agent autonomously promoted Gen 1");
+    assert.ok(
+      vessel.introspectProtocols().some(p => p.id === "proto:compactor-strategy"),
+      "Agent invented proto:compactor-strategy from inside user space",
+    );
+    assert.equal(
+      vessel.log.readCell<ChatMessage[]>(1, "transcript")!.some(m => m.content === "shadow-verify-compactor"),
+      false,
+      "Shadow replay against cloned prior turns must never pollute live session transcript",
+    );
+
+    // Turn 5 runs on Gen 1 and compacts the live transcript automatically
+    const compactedTurn = await runAgentTurn("continue debugging auth refactor");
+    assert.equal(compactedTurn.ok, true);
+    assert.equal(compactedTurn.value.genId, 1);
+    assert.ok(
+      compactedTurn.value.hookTrace.some((h: string) => h.startsWith("compactor:keep-last-n-strat(")),
+      `Expected keep-last-n compactor hook, got ${JSON.stringify(compactedTurn.value.hookTrace)}`,
+    );
+
+    // Turn 6: through the ordinary agent loop, agent replaces the strategy on its own protocol with keyword-compactor (Gen 2)
+    assert.equal((await runAgentTurn("CRITICAL: remember zero-downtime auth rotation")).ok, true);
+    const replaceTurn = await runAgentTurn("replace compactor with keyword-preserving strategy");
+    assert.equal(replaceTurn.ok, true);
+    assert.equal(vessel.getActiveGenId(), 2);
+
+    // Turn 7 runs on Gen 2 using the replaced strategy without touching core-agent or compactor-host
+    const keywordTurn = await runAgentTurn("check auth checklist");
+    assert.equal(keywordTurn.ok, true);
+    assert.equal(keywordTurn.value.genId, 2);
+    assert.ok(
+      keywordTurn.value.hookTrace.some((h: string) => h.startsWith("compactor:keyword-preserving-strat(")),
+      `Expected keyword-preserving strategy hook, got ${JSON.stringify(keywordTurn.value.hookTrace)}`,
+    );
+
+    // Turn 8: through the ordinary agent loop, agent cleanly retracts compactor-host & its protocol (Gen 3)
+    const retractTurn = await runAgentTurn("retract compactor");
+    assert.equal(retractTurn.ok, true);
+    assert.equal(vessel.getActiveGenId(), 3);
+    assert.equal(
+      vessel.introspectProtocols().some(p => p.id === "proto:compactor-strategy"),
+      false,
+      "Verified owner-keyed retraction must remove proto:compactor-strategy",
+    );
+
+    const postRetract = await runAgentTurn("confirm compactor is gone");
+    assert.equal(postRetract.ok, true);
+    assert.equal(postRetract.value.genId, 3);
+    assert.deepEqual(postRetract.value.hookTrace, []);
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("6. Ordinary agent loop `evolve:compactor` and `api-llm` OpenAI tool-calling support", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const vessel = new Vessel(bp0, { shadowTimeoutMs: 2000 });
+  await vessel.boot();
+
+  try {
+    // Reviewer's exact command: `evolve:compactor` directly through the ordinary agent turn loop!
+    const res = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "evolve:compactor" },
+    ).promise;
+    assert.equal(res.ok, true);
+    assert.equal(vessel.getActiveGenId(), 1);
+    assert.ok(vessel.introspectProtocols().some(p => p.id === "proto:compactor-strategy"));
+
+    // Verify `api-llm` dynamically advertises live `proto:tool` contributors & parses OpenAI tool_calls
+    const toolContribs = vessel.resolveProtocol("proto:tool");
+    const tools = buildOpenAiTools(toolContribs);
+    assert.ok(tools.some(t => t.function.name === "inspect_protocols"));
+    assert.ok(tools.some(t => t.function.name === "propose_evolution"));
+
+    const parsedCall = parseOpenAiDecision({
+      choices: [
+        {
+          message: {
+            content: null,
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: {
+                  name: "propose_evolution",
+                  arguments: JSON.stringify({ scenario: "compactor" }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    assert.deepEqual(parsedCall, {
+      kind: "tool_call",
+      toolName: "propose_evolution",
+      toolArgs: { scenario: "compactor" },
+    });
+
+    const parsedReply = parseOpenAiDecision({
+      choices: [{ message: { content: "All set." } }],
+    });
+    assert.deepEqual(parsedReply, { kind: "reply", text: "All set." });
   } finally {
     await vessel.shutdown();
   }

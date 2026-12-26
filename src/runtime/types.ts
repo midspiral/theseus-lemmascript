@@ -39,7 +39,7 @@ export interface HostCapCall {
   callId: number;
   /** The module inside the worker claiming to invoke this capability. */
   moduleId: string;
-  /** Operation name: "cell.get" | "cell.set" | "protocol.list" | "protocol.invoke" | "note.read" | "note.write" | "evolve.propose" | "trace.recent" */
+  /** Operation name: "cell.get" | "cell.set" | "protocol.list" | "protocol.resolve" | "protocol.invoke" | "blueprint.get" | "note.read" | "note.write" | "evolve.propose" */
   op: string;
   args: Record<string, unknown>;
 }
@@ -105,6 +105,7 @@ export interface VoyageEvent {
     | "gen_committed"
     | "gen_aborted"
     | "gen_rolled_back"
+    | "gen_reclaiming"
     | "gen_terminated"
     | "step_started"
     | "step_finished"

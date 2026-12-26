@@ -49,13 +49,14 @@ export async function runTurn(
   let messages: ChatMessage[] = ctxState.messages;
   const hookTrace: string[] = ctxState.hookTrace ?? [];
   let lastToolResult: { toolName: string; output: unknown } | null = null;
+  const toolHistory: Array<{ toolName: string; output: unknown }> = [];
 
-  // 2. Ask the active `proto:llm` provider for a decision (up to 3 tool rounds).
-  for (let round = 0; round < 3; round++) {
+  // 2. Ask the active `proto:llm` provider for a decision (up to 6 tool rounds).
+  for (let round = 0; round < 6; round++) {
     const decision: LlmDecision = await cap.call<LlmDecision>("protocol.invoke", {
       protocolId: "proto:llm",
       sessionId,
-      payload: { sessionId, messages, lastToolResult, genId: cap.genId },
+      payload: { sessionId, messages, lastToolResult, toolHistory, genId: cap.genId, isShadow: cap.isShadow },
     });
 
     if (decision.kind === "tool_call" && decision.toolName) {
@@ -66,6 +67,7 @@ export async function runTurn(
         payload: { sessionId, ...(decision.toolArgs ?? {}) },
       });
       lastToolResult = { toolName: decision.toolName, output: toolOut };
+      toolHistory.push(lastToolResult);
       messages = [
         ...messages,
         {
@@ -90,6 +92,7 @@ export async function runTurn(
       transcriptLen: messages.length,
       hookTrace,
       lastToolResult,
+      toolHistory,
     };
   }
 

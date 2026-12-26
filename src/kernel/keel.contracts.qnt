@@ -28,6 +28,7 @@ module keel_contracts {
     capsSafe: bool,
     shadowPassed: bool,
     committed: bool,
+    reclaiming: bool,
     terminated: bool,
   }
 
@@ -110,10 +111,10 @@ module keel_contracts {
     Set(true, false).filter(_r => canBeginShadow_ensures(swap, candidateId, _r))
 
   pure def canCommitGeneration(swap: SwapPhase, candidate: GenRecord): bool =
-    ((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.terminated))
+    (((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.reclaiming)) and not(candidate.terminated))
 
   pure def canCommitGeneration_ensures(swap: SwapPhase, candidate: GenRecord, res: bool): bool =
-    ((res == ((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.terminated))))
+    ((res == (((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.reclaiming)) and not(candidate.terminated))))
 
   // Nondeterministic oracle: ALL return values permitted by canCommitGeneration's LemmaScript contract
   pure def canCommitGeneration_valid(swap: SwapPhase, candidate: GenRecord): Set[bool] =
@@ -130,43 +131,63 @@ module keel_contracts {
     Set(true, false).filter(_r => canAbortSwap_ensures(swap, _r))
 
   pure def canRollback(swap: SwapPhase, activeGen: GenRecord, targetGen: GenRecord, rollbackGenId: int): bool =
-    (((((((SwapPhase_is_idle(swap) and (activeGen.genId != targetGen.genId)) and (targetGen.genId == rollbackGenId)) and (rollbackGenId >= 0)) and targetGen.committed) and not(targetGen.terminated)) and targetGen.wellFormed) and targetGen.capsSafe)
+    ((((((((SwapPhase_is_idle(swap) and (activeGen.genId != targetGen.genId)) and (targetGen.genId == rollbackGenId)) and (rollbackGenId >= 0)) and targetGen.committed) and not(targetGen.reclaiming)) and not(targetGen.terminated)) and targetGen.wellFormed) and targetGen.capsSafe)
 
   pure def canRollback_ensures(swap: SwapPhase, activeGen: GenRecord, targetGen: GenRecord, rollbackGenId: int, res: bool): bool =
-    ((res == (((((((SwapPhase_is_idle(swap) and (activeGen.genId != targetGen.genId)) and (targetGen.genId == rollbackGenId)) and (rollbackGenId >= 0)) and targetGen.committed) and not(targetGen.terminated)) and targetGen.wellFormed) and targetGen.capsSafe)))
+    ((res == ((((((((SwapPhase_is_idle(swap) and (activeGen.genId != targetGen.genId)) and (targetGen.genId == rollbackGenId)) and (rollbackGenId >= 0)) and targetGen.committed) and not(targetGen.reclaiming)) and not(targetGen.terminated)) and targetGen.wellFormed) and targetGen.capsSafe)))
 
   // Nondeterministic oracle: ALL return values permitted by canRollback's LemmaScript contract
   pure def canRollback_valid(swap: SwapPhase, activeGen: GenRecord, targetGen: GenRecord, rollbackGenId: int): Set[bool] =
     Set(true, false).filter(_r => canRollback_ensures(swap, activeGen, targetGen, rollbackGenId, _r))
 
-  pure def nextRollbackAnchor(newActive: GenRecord, parentAlive: bool): int =
-    (if ((newActive.genId == 0)) (-1) else (if (((newActive.parentId >= 0) and parentAlive)) newActive.parentId else 0))
+  pure def canUseAsRollbackAnchor(g: GenRecord): bool =
+    ((((g.committed and not(g.reclaiming)) and not(g.terminated)) and g.wellFormed) and g.capsSafe)
 
-  pure def nextRollbackAnchor_ensures(newActive: GenRecord, parentAlive: bool, res: int): bool =
-    ((res == (if ((newActive.genId == 0)) (-1) else (if (((newActive.parentId >= 0) and parentAlive)) newActive.parentId else 0))))
+  pure def canUseAsRollbackAnchor_ensures(g: GenRecord, res: bool): bool =
+    ((res == ((((g.committed and not(g.reclaiming)) and not(g.terminated)) and g.wellFormed) and g.capsSafe)))
+
+  // Nondeterministic oracle: ALL return values permitted by canUseAsRollbackAnchor's LemmaScript contract
+  pure def canUseAsRollbackAnchor_valid(g: GenRecord): Set[bool] =
+    Set(true, false).filter(_r => canUseAsRollbackAnchor_ensures(g, _r))
+
+  pure def nextRollbackAnchor(newActive: GenRecord, parentUsable: bool): int =
+    (if ((newActive.genId == 0)) (-1) else (if (((newActive.parentId >= 0) and parentUsable)) newActive.parentId else 0))
+
+  pure def nextRollbackAnchor_ensures(newActive: GenRecord, parentUsable: bool, res: int): bool =
+    ((res == (if ((newActive.genId == 0)) (-1) else (if (((newActive.parentId >= 0) and parentUsable)) newActive.parentId else 0))))
 
   // Nondeterministic oracle: ALL return values permitted by nextRollbackAnchor's LemmaScript contract
-  pure def nextRollbackAnchor_valid(newActive: GenRecord, parentAlive: bool): Set[int] =
-    Set((if ((newActive.genId == 0)) (-1) else (if (((newActive.parentId >= 0) and parentAlive)) newActive.parentId else 0))).filter(_r => nextRollbackAnchor_ensures(newActive, parentAlive, _r))
+  pure def nextRollbackAnchor_valid(newActive: GenRecord, parentUsable: bool): Set[int] =
+    Set((if ((newActive.genId == 0)) (-1) else (if (((newActive.parentId >= 0) and parentUsable)) newActive.parentId else 0))).filter(_r => nextRollbackAnchor_ensures(newActive, parentUsable, _r))
 
-  pure def canStartStep(activeGen: GenRecord): bool =
-    (((activeGen.committed and not(activeGen.terminated)) and activeGen.wellFormed) and activeGen.capsSafe)
+  pure def canStartStep(activeGen: GenRecord, steps: List[InFlightStep], sessionId: int): bool =
+    (((((activeGen.committed and not(activeGen.reclaiming)) and not(activeGen.terminated)) and activeGen.wellFormed) and activeGen.capsSafe) and (countSessionSteps(steps, sessionId) == 0))
 
-  pure def canStartStep_ensures(activeGen: GenRecord, res: bool): bool =
-    ((res == (((activeGen.committed and not(activeGen.terminated)) and activeGen.wellFormed) and activeGen.capsSafe)))
+  pure def canStartStep_ensures(activeGen: GenRecord, steps: List[InFlightStep], sessionId: int, res: bool): bool =
+    ((res == (((((activeGen.committed and not(activeGen.reclaiming)) and not(activeGen.terminated)) and activeGen.wellFormed) and activeGen.capsSafe) and (countSessionSteps(steps, sessionId) == 0))))
 
   // Nondeterministic oracle: ALL return values permitted by canStartStep's LemmaScript contract
-  pure def canStartStep_valid(activeGen: GenRecord): Set[bool] =
-    Set(true, false).filter(_r => canStartStep_ensures(activeGen, _r))
+  pure def canStartStep_valid(activeGen: GenRecord, steps: List[InFlightStep], sessionId: int): Set[bool] =
+    Set(true, false).filter(_r => canStartStep_ensures(activeGen, steps, sessionId, _r))
 
-  pure def canTerminateGeneration(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: List[InFlightStep]): bool =
-    (((((not(g.terminated) and (g.genId != 0)) and (g.genId != activeGenId)) and (g.genId != rollbackGenId)) and (SwapPhase_is_idle(swap) or (SwapPhase_candidateId(swap) != g.genId))) and (countPinnedSteps(steps, g.genId) == 0))
+  pure def canBeginTerminateGeneration(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: List[InFlightStep]): bool =
+    ((((((not(g.reclaiming) and not(g.terminated)) and (g.genId != 0)) and (g.genId != activeGenId)) and (g.genId != rollbackGenId)) and (SwapPhase_is_idle(swap) or (SwapPhase_candidateId(swap) != g.genId))) and (countPinnedSteps(steps, g.genId) == 0))
 
-  pure def canTerminateGeneration_ensures(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: List[InFlightStep], res: bool): bool =
-    ((res == (((((not(g.terminated) and (g.genId != 0)) and (g.genId != activeGenId)) and (g.genId != rollbackGenId)) and (SwapPhase_is_idle(swap) or (SwapPhase_candidateId(swap) != g.genId))) and (countPinnedSteps(steps, g.genId) == 0))))
+  pure def canBeginTerminateGeneration_ensures(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: List[InFlightStep], res: bool): bool =
+    ((res == ((((((not(g.reclaiming) and not(g.terminated)) and (g.genId != 0)) and (g.genId != activeGenId)) and (g.genId != rollbackGenId)) and (SwapPhase_is_idle(swap) or (SwapPhase_candidateId(swap) != g.genId))) and (countPinnedSteps(steps, g.genId) == 0))))
 
-  // Nondeterministic oracle: ALL return values permitted by canTerminateGeneration's LemmaScript contract
-  pure def canTerminateGeneration_valid(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: List[InFlightStep]): Set[bool] =
-    Set(true, false).filter(_r => canTerminateGeneration_ensures(g, activeGenId, rollbackGenId, swap, steps, _r))
+  // Nondeterministic oracle: ALL return values permitted by canBeginTerminateGeneration's LemmaScript contract
+  pure def canBeginTerminateGeneration_valid(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: List[InFlightStep]): Set[bool] =
+    Set(true, false).filter(_r => canBeginTerminateGeneration_ensures(g, activeGenId, rollbackGenId, swap, steps, _r))
+
+  pure def canCompleteTerminateGeneration(g: GenRecord): bool =
+    (g.reclaiming and not(g.terminated))
+
+  pure def canCompleteTerminateGeneration_ensures(g: GenRecord, res: bool): bool =
+    ((res == (g.reclaiming and not(g.terminated))))
+
+  // Nondeterministic oracle: ALL return values permitted by canCompleteTerminateGeneration's LemmaScript contract
+  pure def canCompleteTerminateGeneration_valid(g: GenRecord): Set[bool] =
+    Set(true, false).filter(_r => canCompleteTerminateGeneration_ensures(g, _r))
 
 }

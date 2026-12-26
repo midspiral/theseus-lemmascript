@@ -3,3 +3,4 @@ _apalache-out/
 *.dfy.base
 *.dfy.merged
 *.log
+.env

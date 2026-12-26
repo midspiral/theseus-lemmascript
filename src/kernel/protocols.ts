@@ -247,9 +247,35 @@ export function uniqueProtocolIds(protos: ProtocolDef[]): boolean {
   return true;
 }
 
+/** Check that contribution IDs are unique within each protocol (`(protocolId, id)` is a key). */
+export function uniqueContributionIds(contribs: Contribution[]): boolean {
+  //@ verify
+  //@ type i nat
+  //@ type j nat
+  //@ ensures \result === forall(i, j, 0 <= i && i < j && j < contribs.length ==> !(contribs[i].protocolId === contribs[j].protocolId && contribs[i].id === contribs[j].id))
+  let i = 0;
+  while (i < contribs.length) {
+    //@ invariant 0 <= i && i <= contribs.length
+    //@ invariant forall(a, b, 0 <= a && a < i && a < b && b < contribs.length ==> !(contribs[a].protocolId === contribs[b].protocolId && contribs[a].id === contribs[b].id))
+    //@ decreases contribs.length - i
+    let j = i + 1;
+    while (j < contribs.length) {
+      //@ invariant i + 1 <= j && j <= contribs.length
+      //@ invariant forall(b, i < b && b < j ==> !(contribs[i].protocolId === contribs[b].protocolId && contribs[i].id === contribs[b].id))
+      //@ decreases contribs.length - j
+      if (contribs[i].protocolId === contribs[j].protocolId && contribs[i].id === contribs[j].id) {
+        return false;
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
 /**
  * Full referential well-formedness of a generation's open-protocol graph:
- *  1. Unique module IDs and unique protocol IDs;
+ *  1. Unique module IDs, unique protocol IDs, and unique `(protocolId, id)` contribution keys;
  *  2. Every protocol owner exists in `mods`;
  *  3. Every contribution references an existing protocol, an existing owner module
  *     that holds the protocol's `requiredCap`, and a loaded `(target.moduleId, target.version)` in `mods`;
@@ -265,6 +291,7 @@ export function generationWellFormed(
   //@ type c nat
   //@ ensures \result ==> forall(i, j, 0 <= i && i < j && j < mods.length ==> mods[i].id !== mods[j].id)
   //@ ensures \result ==> forall(i, j, 0 <= i && i < j && j < protos.length ==> protos[i].id !== protos[j].id)
+  //@ ensures \result ==> forall(i, j, 0 <= i && i < j && j < contribs.length ==> !(contribs[i].protocolId === contribs[j].protocolId && contribs[i].id === contribs[j].id))
   //@ ensures \result ==> forall(p, 0 <= p && p < protos.length ==> exists(m, 0 <= m && m < mods.length && mods[m].id === protos[p].owner))
   //@ ensures \result ==> forall(p, 0 <= p && p < protos.length && protos[p].policy === "unique" ==> countProtocolContributions(contribs, protos[p].id) <= 1)
   //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> exists(p, 0 <= p && p < protos.length && protos[p].id === contribs[c].protocolId))
@@ -272,6 +299,7 @@ export function generationWellFormed(
   //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> exists(m, 0 <= m && m < mods.length && mods[m].id === contribs[c].target.moduleId && mods[m].version === contribs[c].target.version))
   if (!uniqueModuleIds(mods)) return false;
   if (!uniqueProtocolIds(protos)) return false;
+  if (!uniqueContributionIds(contribs)) return false;
 
   let p = 0;
   while (p < protos.length) {

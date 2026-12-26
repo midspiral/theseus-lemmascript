@@ -26,7 +26,7 @@ datatype StepStatus = running | aborting
 
 datatype InFlightStep = InFlightStep(stepId: int, sessionId: int, genId: int, status: StepStatus)
 
-datatype GenRecord = GenRecord(genId: int, parentId: int, wellFormed: bool, capsSafe: bool, shadowPassed: bool, committed: bool, terminated: bool)
+datatype GenRecord = GenRecord(genId: int, parentId: int, wellFormed: bool, capsSafe: bool, shadowPassed: bool, committed: bool, reclaiming: bool, terminated: bool)
 
 function countPinnedSteps(steps: seq<InFlightStep>, genId: int): int
 {
@@ -131,11 +131,11 @@ lemma canBeginShadow_ensures(swap: SwapPhase, candidateId: int)
 
 function canCommitGeneration(swap: SwapPhase, candidate: GenRecord): bool
 {
-  ((((((swap.shadow? && (swap.candidateId == candidate.genId)) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.terminated))
+  (((((((swap.shadow? && (swap.candidateId == candidate.genId)) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.reclaiming)) && !(candidate.terminated))
 }
 
 lemma canCommitGeneration_ensures(swap: SwapPhase, candidate: GenRecord)
-  ensures (canCommitGeneration(swap, candidate) == ((((((swap.shadow? && (swap.candidateId == candidate.genId)) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.terminated)))
+  ensures (canCommitGeneration(swap, candidate) == (((((((swap.shadow? && (swap.candidateId == candidate.genId)) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.reclaiming)) && !(candidate.terminated)))
 {
 }
 
@@ -151,47 +151,67 @@ lemma canAbortSwap_ensures(swap: SwapPhase)
 
 function canRollback(swap: SwapPhase, activeGen: GenRecord, targetGen: GenRecord, rollbackGenId: int): bool
 {
-  (((((((swap.idle? && (activeGen.genId != targetGen.genId)) && (targetGen.genId == rollbackGenId)) && (rollbackGenId >= 0)) && targetGen.committed) && !(targetGen.terminated)) && targetGen.wellFormed) && targetGen.capsSafe)
+  ((((((((swap.idle? && (activeGen.genId != targetGen.genId)) && (targetGen.genId == rollbackGenId)) && (rollbackGenId >= 0)) && targetGen.committed) && !(targetGen.reclaiming)) && !(targetGen.terminated)) && targetGen.wellFormed) && targetGen.capsSafe)
 }
 
 lemma canRollback_ensures(swap: SwapPhase, activeGen: GenRecord, targetGen: GenRecord, rollbackGenId: int)
-  ensures (canRollback(swap, activeGen, targetGen, rollbackGenId) == (((((((swap.idle? && (activeGen.genId != targetGen.genId)) && (targetGen.genId == rollbackGenId)) && (rollbackGenId >= 0)) && targetGen.committed) && !(targetGen.terminated)) && targetGen.wellFormed) && targetGen.capsSafe))
+  ensures (canRollback(swap, activeGen, targetGen, rollbackGenId) == ((((((((swap.idle? && (activeGen.genId != targetGen.genId)) && (targetGen.genId == rollbackGenId)) && (rollbackGenId >= 0)) && targetGen.committed) && !(targetGen.reclaiming)) && !(targetGen.terminated)) && targetGen.wellFormed) && targetGen.capsSafe))
 {
 }
 
-function nextRollbackAnchor(newActive: GenRecord, parentAlive: bool): int
+function canUseAsRollbackAnchor(g: GenRecord): bool
+{
+  ((((g.committed && !(g.reclaiming)) && !(g.terminated)) && g.wellFormed) && g.capsSafe)
+}
+
+lemma canUseAsRollbackAnchor_ensures(g: GenRecord)
+  ensures (canUseAsRollbackAnchor(g) == ((((g.committed && !(g.reclaiming)) && !(g.terminated)) && g.wellFormed) && g.capsSafe))
+{
+}
+
+function nextRollbackAnchor(newActive: GenRecord, parentUsable: bool): int
 {
   if (newActive.genId == 0) then
     -1
   else
-    if ((newActive.parentId >= 0) && parentAlive) then
+    if ((newActive.parentId >= 0) && parentUsable) then
       newActive.parentId
     else
       0
 }
 
-lemma nextRollbackAnchor_ensures(newActive: GenRecord, parentAlive: bool)
-  ensures (nextRollbackAnchor(newActive, parentAlive) == (if (newActive.genId == 0) then -1 else (if ((newActive.parentId >= 0) && parentAlive) then newActive.parentId else 0)))
+lemma nextRollbackAnchor_ensures(newActive: GenRecord, parentUsable: bool)
+  ensures (nextRollbackAnchor(newActive, parentUsable) == (if (newActive.genId == 0) then -1 else (if ((newActive.parentId >= 0) && parentUsable) then newActive.parentId else 0)))
 {
 }
 
-function canStartStep(activeGen: GenRecord): bool
+function canStartStep(activeGen: GenRecord, steps: seq<InFlightStep>, sessionId: int): bool
 {
-  (((activeGen.committed && !(activeGen.terminated)) && activeGen.wellFormed) && activeGen.capsSafe)
+  (((((activeGen.committed && !(activeGen.reclaiming)) && !(activeGen.terminated)) && activeGen.wellFormed) && activeGen.capsSafe) && (countSessionSteps(steps, sessionId) == 0))
 }
 
-lemma canStartStep_ensures(activeGen: GenRecord)
-  ensures (canStartStep(activeGen) == (((activeGen.committed && !(activeGen.terminated)) && activeGen.wellFormed) && activeGen.capsSafe))
+lemma canStartStep_ensures(activeGen: GenRecord, steps: seq<InFlightStep>, sessionId: int)
+  ensures (canStartStep(activeGen, steps, sessionId) == (((((activeGen.committed && !(activeGen.reclaiming)) && !(activeGen.terminated)) && activeGen.wellFormed) && activeGen.capsSafe) && (countSessionSteps(steps, sessionId) == 0)))
 {
 }
 
-function canTerminateGeneration(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: seq<InFlightStep>): bool
+function canBeginTerminateGeneration(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: seq<InFlightStep>): bool
 {
-  (((((!(g.terminated) && (g.genId != 0)) && (g.genId != activeGenId)) && (g.genId != rollbackGenId)) && (swap.idle? || (swap.candidateId != g.genId))) && (countPinnedSteps(steps, g.genId) == 0))
+  ((((((!(g.reclaiming) && !(g.terminated)) && (g.genId != 0)) && (g.genId != activeGenId)) && (g.genId != rollbackGenId)) && (swap.idle? || (swap.candidateId != g.genId))) && (countPinnedSteps(steps, g.genId) == 0))
 }
 
-lemma canTerminateGeneration_ensures(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: seq<InFlightStep>)
-  ensures (canTerminateGeneration(g, activeGenId, rollbackGenId, swap, steps) == (((((!(g.terminated) && (g.genId != 0)) && (g.genId != activeGenId)) && (g.genId != rollbackGenId)) && (swap.idle? || (swap.candidateId != g.genId))) && (countPinnedSteps(steps, g.genId) == 0)))
+lemma canBeginTerminateGeneration_ensures(g: GenRecord, activeGenId: int, rollbackGenId: int, swap: SwapPhase, steps: seq<InFlightStep>)
+  ensures (canBeginTerminateGeneration(g, activeGenId, rollbackGenId, swap, steps) == ((((((!(g.reclaiming) && !(g.terminated)) && (g.genId != 0)) && (g.genId != activeGenId)) && (g.genId != rollbackGenId)) && (swap.idle? || (swap.candidateId != g.genId))) && (countPinnedSteps(steps, g.genId) == 0)))
+{
+}
+
+function canCompleteTerminateGeneration(g: GenRecord): bool
+{
+  (g.reclaiming && !(g.terminated))
+}
+
+lemma canCompleteTerminateGeneration_ensures(g: GenRecord)
+  ensures (canCompleteTerminateGeneration(g) == (g.reclaiming && !(g.terminated)))
 {
 }
 

@@ -23,6 +23,7 @@ module keel_bug_no_rcu {
     capsSafe: true,
     shadowPassed: true,
     committed: true,
+    reclaiming: false,
     terminated: false,
   }
 
@@ -48,6 +49,7 @@ module keel_bug_no_rcu {
       capsSafe: true,
       shadowPassed: false,
       committed: false,
+      reclaiming: false,
       terminated: false,
     }),
     nextGenId' = nextGenId + 1,

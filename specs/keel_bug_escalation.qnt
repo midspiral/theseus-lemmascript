@@ -26,6 +26,7 @@ module keel_bug_escalation {
     capsSafe: true,
     shadowPassed: true,
     committed: true,
+    reclaiming: false,
     terminated: false,
   }
 
@@ -50,6 +51,7 @@ module keel_bug_escalation {
         capsSafe: actuallySafe,
         shadowPassed: false,
         committed: false,
+        reclaiming: false,
         terminated: false,
       }),
       nextGenId' = nextGenId + 1,

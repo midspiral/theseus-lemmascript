@@ -3,7 +3,8 @@
 /**
  * Ship-of-Theseus microkernel ("keel"):
  * Generational swap lifecycle, monotone capability admission,
- * unbrickable rollback anchor, and RCU 2-version step pinning.
+ * unbrickable rollback anchor, split-phase async RCU reclamation,
+ * and same-session step exclusion.
  *
  * Verified unbounded in LemmaScript (Dafny) and lowered directly into
  * `src/kernel/keel.contracts.qnt` by `lemmascript-quint`.
@@ -31,6 +32,8 @@ export interface GenRecord {
   capsSafe: boolean;
   shadowPassed: boolean;
   committed: boolean;
+  /** True after control plane initiates reclamation while async Worker shutdown is still in flight. */
+  reclaiming: boolean;
   terminated: boolean;
 }
 
@@ -134,11 +137,11 @@ export function canBeginShadow(swap: SwapPhase, candidateId: number): boolean {
 /**
  * Admission guard for atomically flipping the active generation to `candidate`.
  * Requires shadow verification to have passed, static well-formedness and
- * capability safety to hold, and `candidate` to be fresh (uncommitted & alive).
+ * capability safety to hold, and `candidate` to be fresh (uncommitted, not reclaiming, not terminated).
  */
 export function canCommitGeneration(swap: SwapPhase, candidate: GenRecord): boolean {
   //@ verify
-  //@ ensures \result === (swap.tag === "shadow" && swap.candidateId === candidate.genId && candidate.wellFormed && candidate.capsSafe && candidate.shadowPassed && !candidate.committed && !candidate.terminated)
+  //@ ensures \result === (swap.tag === "shadow" && swap.candidateId === candidate.genId && candidate.wellFormed && candidate.capsSafe && candidate.shadowPassed && !candidate.committed && !candidate.reclaiming && !candidate.terminated)
   return (
     swap.tag === "shadow" &&
     swap.candidateId === candidate.genId &&
@@ -146,6 +149,7 @@ export function canCommitGeneration(swap: SwapPhase, candidate: GenRecord): bool
     candidate.capsSafe &&
     candidate.shadowPassed &&
     !candidate.committed &&
+    !candidate.reclaiming &&
     !candidate.terminated
   );
 }
@@ -159,7 +163,7 @@ export function canAbortSwap(swap: SwapPhase): boolean {
 
 /**
  * Guard for rolling back from `activeGen` to the live rollback anchor `targetGen`.
- * Only allowed when no swap is in flight and `targetGen` is the designated live anchor.
+ * Only allowed when no swap is in flight and `targetGen` is the designated live (non-reclaiming) anchor.
  */
 export function canRollback(
   swap: SwapPhase,
@@ -168,13 +172,14 @@ export function canRollback(
   rollbackGenId: number,
 ): boolean {
   //@ verify
-  //@ ensures \result === (swap.tag === "idle" && activeGen.genId !== targetGen.genId && targetGen.genId === rollbackGenId && rollbackGenId >= 0 && targetGen.committed && !targetGen.terminated && targetGen.wellFormed && targetGen.capsSafe)
+  //@ ensures \result === (swap.tag === "idle" && activeGen.genId !== targetGen.genId && targetGen.genId === rollbackGenId && rollbackGenId >= 0 && targetGen.committed && !targetGen.reclaiming && !targetGen.terminated && targetGen.wellFormed && targetGen.capsSafe)
   return (
     swap.tag === "idle" &&
     activeGen.genId !== targetGen.genId &&
     targetGen.genId === rollbackGenId &&
     rollbackGenId >= 0 &&
     targetGen.committed &&
+    !targetGen.reclaiming &&
     !targetGen.terminated &&
     targetGen.wellFormed &&
     targetGen.capsSafe
@@ -182,37 +187,66 @@ export function canRollback(
 }
 
 /**
- * Compute the next rollback anchor after rolling back onto `newActive`:
- * - Gen 0 (the bootstrap keel) has no rollback target (-1).
- * - Otherwise, prefer `newActive.parentId` if still alive; fall back to Gen 0
- *   (the permanent unbrickable bootstrap keel) if intermediate ancestors were reclaimed.
+ * Guard deciding whether a parent generation is still live and eligible to serve
+ * as the next rollback anchor after a rollback.
+ * Crucially excludes generations with `reclaiming === true` so a rollback overlapping
+ * with async Worker shutdown falls back to Gen 0 instead of acquiring a dying anchor.
  */
-export function nextRollbackAnchor(newActive: GenRecord, parentAlive: boolean): number {
+export function canUseAsRollbackAnchor(g: GenRecord): boolean {
   //@ verify
-  //@ ensures \result === (newActive.genId === 0 ? -1 : (newActive.parentId >= 0 && parentAlive ? newActive.parentId : 0))
-  if (newActive.genId === 0) return -1;
-  if (newActive.parentId >= 0 && parentAlive) return newActive.parentId;
-  return 0;
-}
-
-/** Guard for pinning a new agent effect step onto `activeGen`. */
-export function canStartStep(activeGen: GenRecord): boolean {
-  //@ verify
-  //@ ensures \result === (activeGen.committed && !activeGen.terminated && activeGen.wellFormed && activeGen.capsSafe)
-  return activeGen.committed && !activeGen.terminated && activeGen.wellFormed && activeGen.capsSafe;
+  //@ ensures \result === (g.committed && !g.reclaiming && !g.terminated && g.wellFormed && g.capsSafe)
+  return g.committed && !g.reclaiming && !g.terminated && g.wellFormed && g.capsSafe;
 }
 
 /**
- * RCU 2-version reclamation guard:
- * A generation's worker isolate may be terminated iff it is:
- *  1. not already terminated,
+ * Compute the next rollback anchor after rolling back onto `newActive`:
+ * - Gen 0 (the bootstrap keel) has no rollback target (-1).
+ * - Otherwise, prefer `newActive.parentId` if still usable (`canUseAsRollbackAnchor`);
+ *   fall back to Gen 0 (the permanent unbrickable bootstrap keel) if intermediate
+ *   ancestors are already reclaiming or terminated.
+ */
+export function nextRollbackAnchor(newActive: GenRecord, parentUsable: boolean): number {
+  //@ verify
+  //@ ensures \result === (newActive.genId === 0 ? -1 : (newActive.parentId >= 0 && parentUsable ? newActive.parentId : 0))
+  if (newActive.genId === 0) return -1;
+  if (newActive.parentId >= 0 && parentUsable) return newActive.parentId;
+  return 0;
+}
+
+/**
+ * Guard for pinning a new agent effect step onto `activeGen`:
+ * - `activeGen` must be committed, live (not reclaiming/terminated), well-formed, and capability-safe;
+ * - `sessionId` must have zero in-flight steps across all generations (prevents overlapping
+ *   same-session turns across generations from clobbering durable session cells).
+ */
+export function canStartStep(
+  activeGen: GenRecord,
+  steps: InFlightStep[],
+  sessionId: number,
+): boolean {
+  //@ verify
+  //@ ensures \result === (activeGen.committed && !activeGen.reclaiming && !activeGen.terminated && activeGen.wellFormed && activeGen.capsSafe && countSessionSteps(steps, sessionId) === 0)
+  return (
+    activeGen.committed &&
+    !activeGen.reclaiming &&
+    !activeGen.terminated &&
+    activeGen.wellFormed &&
+    activeGen.capsSafe &&
+    countSessionSteps(steps, sessionId) === 0
+  );
+}
+
+/**
+ * Phase 1 of split-phase RCU reclamation (synchronous control-plane reservation):
+ * A generation may transition to `reclaiming` (initiating async Worker shutdown) iff it is:
+ *  1. not already reclaiming and not already terminated,
  *  2. not the permanent bootstrap keel (gen 0),
  *  3. not the active generation,
  *  4. not the current rollback anchor (`rollbackGenId`),
  *  5. not the currently staged/shadow candidate, and
  *  6. referenced by zero pinned in-flight steps.
  */
-export function canTerminateGeneration(
+export function canBeginTerminateGeneration(
   g: GenRecord,
   activeGenId: number,
   rollbackGenId: number,
@@ -220,8 +254,9 @@ export function canTerminateGeneration(
   steps: InFlightStep[],
 ): boolean {
   //@ verify
-  //@ ensures \result === (!g.terminated && g.genId !== 0 && g.genId !== activeGenId && g.genId !== rollbackGenId && (swap.tag === "idle" || swap.candidateId !== g.genId) && countPinnedSteps(steps, g.genId) === 0)
+  //@ ensures \result === (!g.reclaiming && !g.terminated && g.genId !== 0 && g.genId !== activeGenId && g.genId !== rollbackGenId && (swap.tag === "idle" || swap.candidateId !== g.genId) && countPinnedSteps(steps, g.genId) === 0)
   return (
+    !g.reclaiming &&
     !g.terminated &&
     g.genId !== 0 &&
     g.genId !== activeGenId &&
@@ -229,4 +264,14 @@ export function canTerminateGeneration(
     (swap.tag === "idle" || swap.candidateId !== g.genId) &&
     countPinnedSteps(steps, g.genId) === 0
   );
+}
+
+/**
+ * Phase 2 of split-phase RCU reclamation (async Worker shutdown completion):
+ * A generation may finish termination iff reclamation was previously initiated and not yet completed.
+ */
+export function canCompleteTerminateGeneration(g: GenRecord): boolean {
+  //@ verify
+  //@ ensures \result === (g.reclaiming && !g.terminated)
+  return g.reclaiming && !g.terminated;
 }

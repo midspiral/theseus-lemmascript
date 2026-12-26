@@ -448,9 +448,37 @@ method uniqueProtocolIds(protos: seq<ProtocolDef>) returns (res: bool)
   return true;
 }
 
+method uniqueContributionIds(contribs: seq<Contribution>) returns (res: bool)
+  ensures (res == forall i: int, j: int :: ((0 <= i) ==> (i < j) ==> (j < |contribs|) ==> !(((contribs[i].protocolId == contribs[j].protocolId) && (contribs[i].id == contribs[j].id)))))
+{
+  var i := 0;
+  while (i < |contribs|)
+    invariant (0 <= i)
+    invariant (i <= |contribs|)
+    invariant forall a: int, b: int :: ((0 <= a) ==> (a < i) ==> (a < b) ==> (b < |contribs|) ==> !(((contribs[a].protocolId == contribs[b].protocolId) && (contribs[a].id == contribs[b].id))))
+    decreases (|contribs| - i)
+  {
+    var j := (i + 1);
+    while (j < |contribs|)
+      invariant ((i + 1) <= j)
+      invariant (j <= |contribs|)
+      invariant forall b: int :: ((i < b) ==> (b < j) ==> !(((contribs[i].protocolId == contribs[b].protocolId) && (contribs[i].id == contribs[b].id))))
+      decreases (|contribs| - j)
+    {
+      if ((contribs[i].protocolId == contribs[j].protocolId) && (contribs[i].id == contribs[j].id)) {
+        return false;
+      }
+      j := (j + 1);
+    }
+    i := (i + 1);
+  }
+  return true;
+}
+
 method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, contribs: seq<Contribution>) returns (res: bool)
   ensures (res ==> forall i: int, j: int :: ((0 <= i) ==> (i < j) ==> (j < |mods|) ==> (mods[i].id != mods[j].id)))
   ensures (res ==> forall i: int, j: int :: ((0 <= i) ==> (i < j) ==> (j < |protos|) ==> (protos[i].id != protos[j].id)))
+  ensures (res ==> forall i: int, j: int :: ((0 <= i) ==> (i < j) ==> (j < |contribs|) ==> !(((contribs[i].protocolId == contribs[j].protocolId) && (contribs[i].id == contribs[j].id)))))
   ensures (res ==> forall p: int :: ((0 <= p) ==> (p < |protos|) ==> exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == protos[p].owner))))
   ensures (res ==> forall p: int :: ((0 <= p) ==> (p < |protos|) ==> protos[p].policy.unique? ==> (countProtocolContributions(contribs, protos[p].id) <= 1)))
   ensures (res ==> forall c: int :: ((0 <= c) ==> (c < |contribs|) ==> exists p: int :: (((0 <= p) && (p < |protos|)) && (protos[p].id == contribs[c].protocolId))))
@@ -465,6 +493,10 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
   if !(i_t2) {
     return false;
   }
+  var i_t3 := uniqueContributionIds(contribs);
+  if !(i_t3) {
+    return false;
+  }
   var p := 0;
   while (p < |protos|)
     invariant (0 <= p)
@@ -473,21 +505,22 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
     invariant forall k: int :: ((0 <= k) ==> (k < p) ==> protos[k].policy.unique? ==> (countProtocolContributions(contribs, protos[k].id) <= 1))
     decreases (|protos| - p)
   {
-    var i_t3 := findModuleIndex(mods, protos[p].owner);
-    if (i_t3 < 0) {
+    var i_t4 := findModuleIndex(mods, protos[p].owner);
+    if (i_t4 < 0) {
       return false;
     }
-    assert 0 <= i_t3 < |mods| && mods[i_t3].id == protos[p].owner;
+    assert 0 <= i_t4 < |mods| && mods[i_t4].id == protos[p].owner;
     var i_branch0 := protos[p].policy.unique?;
     if i_branch0 {
-      var i_t4 := countProtocolContributions(contribs, protos[p].id);
-      i_branch0 := (i_t4 > 1);
+      var i_t5 := countProtocolContributions(contribs, protos[p].id);
+      i_branch0 := (i_t5 > 1);
     }
     if i_branch0 {
       return false;
     }
     p := (p + 1);
   }
+  assert forall k: int :: ((0 <= k) ==> (k < |protos|) ==> exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == protos[k].owner)));
   var c := 0;
   while (c < |contribs|)
     invariant (0 <= c)
@@ -498,22 +531,22 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
     decreases (|contribs| - c)
   {
     var contrib := contribs[c];
-    var i_t5 := findProtocolIndex(protos, contrib.protocolId);
-    var pIdx := i_t5;
+    var i_t6 := findProtocolIndex(protos, contrib.protocolId);
+    var pIdx := i_t6;
     if (pIdx < 0) {
       return false;
     }
-    var i_t6 := findModuleIndex(mods, contrib.owner);
-    var ownerIdx := i_t6;
+    var i_t7 := findModuleIndex(mods, contrib.owner);
+    var ownerIdx := i_t7;
     if (ownerIdx < 0) {
       return false;
     }
-    var i_t7 := hasCapability(mods[ownerIdx].caps, protos[pIdx].requiredCap);
-    if !(i_t7) {
+    var i_t8 := hasCapability(mods[ownerIdx].caps, protos[pIdx].requiredCap);
+    if !(i_t8) {
       return false;
     }
-    var i_t8 := findModuleIndex(mods, contrib.target.moduleId);
-    var targetIdx := i_t8;
+    var i_t9 := findModuleIndex(mods, contrib.target.moduleId);
+    var targetIdx := i_t9;
     if (targetIdx < 0) {
       return false;
     }
@@ -524,6 +557,13 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
     assert 0 <= ownerIdx < |mods| && mods[ownerIdx].id == contribs[c].owner;
     assert 0 <= targetIdx < |mods| && mods[targetIdx].id == contribs[c].target.moduleId && mods[targetIdx].version == contribs[c].target.version;
     c := (c + 1);
+  }
+  forall k: int | 0 <= k < |contribs|
+    ensures exists p': int :: (((0 <= p') && (p' < |protos|)) && (protos[p'].id == contribs[k].protocolId))
+    ensures exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[k].owner))
+    ensures exists m: int :: ((((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[k].target.moduleId)) && (mods[m].version == contribs[k].target.version))
+  {
+    assert k < c;
   }
   return true;
 }

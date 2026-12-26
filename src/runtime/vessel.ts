@@ -2,13 +2,16 @@ import {
   canAbortSwap,
   canAuthorize,
   canBeginShadow,
+  canBeginTerminateGeneration,
   canCommitGeneration,
+  canCompleteTerminateGeneration,
   canProposeCaps,
   canRollback,
   canStageGeneration,
   canStartStep,
-  canTerminateGeneration,
+  canUseAsRollbackAnchor,
   countPinnedSteps,
+  countSessionSteps,
   markStepAborting,
   nextRollbackAnchor,
   removeStep,
@@ -44,11 +47,20 @@ export class KeelBoundaryError extends Error {
   }
 }
 
+export interface ShadowCheckSpec {
+  sessionId?: number;
+  probeMessage?: string;
+  expectHookPrefix?: string;
+  expectNoHookPrefix?: string;
+  maxTranscriptLen?: number;
+}
+
 export interface EvolutionOutcome {
   ok: boolean;
   genId?: number;
   stage: "rejected_caps" | "rejected_wellformed" | "boot_failed" | "shadow_failed" | "committed";
   reason?: string;
+  shadowReport?: Record<string, unknown>;
 }
 
 export interface VesselOptions {
@@ -61,6 +73,12 @@ export interface VesselOptions {
   shadowRunner?: (vessel: Vessel, candidateGenId: number) => Promise<{ ok: boolean; error?: string }>;
   /** Default shadow invocation timeout in ms (catches infinite loops in self-authored plugins). */
   shadowTimeoutMs?: number;
+}
+
+interface QueuedSessionTurn {
+  aborted: boolean;
+  start(): void;
+  cancel(reason: string): void;
 }
 
 function toModuleSpecs(blueprint: GenerationBlueprint): ModuleSpec[] {
@@ -76,8 +94,13 @@ function toModuleSpecs(blueprint: GenerationBlueprint): ModuleSpec[] {
  *
  * All safety-critical state transitions flow through the LemmaScript-verified
  * predicates in `src/kernel/keel.ts` and `src/kernel/protocols.ts`.
- * Session state lives in `DurableVoyageLog` (outside worker heaps), and plugin
- * code executes in isolated Node Worker Threads via `WorkerThreadRuntime`.
+ * - Split-phase reclamation marks `reclaiming = true` synchronously BEFORE `await worker.terminate()`,
+ *   closing the async rollback-vs-reclamation race.
+ * - Same-session exclusion (`canStartStep`) guarantees at most one active step per session across
+ *   all generations, with per-session FIFO serialization in `launchPinnedStep` so unrelated sessions
+ *   still make concurrent progress across generations.
+ * - Session state lives in `DurableVoyageLog` (outside worker heaps), and plugin code executes
+ *   in isolated Node Worker Threads via `WorkerThreadRuntime`.
  */
 export class Vessel {
   readonly log: DurableVoyageLog;
@@ -92,8 +115,10 @@ export class Vessel {
   private swap: SwapPhase = { tag: "idle" };
   private steps: InFlightStep[] = [];
   private nextStepId = 1;
+  private isShutDown = false;
 
   private activeInvocations = new Map<number, ActiveInvocation<unknown>>();
+  private sessionQueues = new Map<number, QueuedSessionTurn[]>();
   private shadowCells = new Map<number, Map<string, unknown>>();
   private readonly useWorkers: boolean;
   private readonly shadowRunner?: VesselOptions["shadowRunner"];
@@ -121,6 +146,7 @@ export class Vessel {
       capsSafe: true,
       shadowPassed: true,
       committed: true,
+      reclaiming: false,
       terminated: false,
     };
     this.gens.set(0, gen0);
@@ -256,6 +282,7 @@ export class Vessel {
       capsSafe,
       shadowPassed: false,
       committed: false,
+      reclaiming: false,
       terminated: false,
     };
     this.gens.set(genId, rec);
@@ -282,7 +309,7 @@ export class Vessel {
       throw new KeelBoundaryError(`markShadowPassed rejected for candidate ${candidateId}`);
     }
     const cand = this.gens.get(candidateId);
-    if (!cand || cand.terminated || cand.shadowPassed) {
+    if (!cand || cand.reclaiming || cand.terminated || cand.shadowPassed) {
       throw new KeelBoundaryError(`markShadowPassed invalid candidate state for ${candidateId}`);
     }
     this.gens.set(candidateId, { ...cand, shadowPassed: true });
@@ -318,7 +345,11 @@ export class Vessel {
     this.log.append("gen_aborted", { genId: candId });
   }
 
-  /** Transition 6: Unbrickable rollback to the live rollback anchor (`rollbackGenId`). */
+  /**
+   * Transition 6: Unbrickable rollback to the live rollback anchor (`rollbackGenId`).
+   * Uses Dafny-verified `canUseAsRollbackAnchor` so any parent currently undergoing async
+   * reclamation (`reclaiming === true`) is excluded and falls back to Bootstrap Keel Gen 0.
+   */
   rollbackGeneration(targetId = this.rollbackGenId): void {
     const activeGen = this.gens.get(this.activeGenId);
     const targetGen = this.gens.get(targetId);
@@ -328,8 +359,8 @@ export class Vessel {
       );
     }
     const parent = this.gens.get(targetGen.parentId);
-    const parentAlive = !!parent && !parent.terminated;
-    const nextRb = nextRollbackAnchor(targetGen, parentAlive);
+    const parentUsable = !!parent && canUseAsRollbackAnchor(parent);
+    const nextRb = nextRollbackAnchor(targetGen, parentUsable);
     this.activeGenId = targetId;
     this.rollbackGenId = nextRb;
     this.swap = { tag: "idle" };
@@ -339,11 +370,16 @@ export class Vessel {
     });
   }
 
-  /** Transition 7: Start an effect step pinned to the current `activeGenId` (RCU read-side). */
+  /**
+   * Transition 7: Start an effect step pinned to `activeGenId` (RCU read-side).
+   * Enforces verified `canStartStep` (including same-session exclusion across generations).
+   */
   startStep(sessionId: number): InFlightStep {
     const activeGen = this.gens.get(this.activeGenId);
-    if (!activeGen || !canStartStep(activeGen)) {
-      throw new KeelBoundaryError(`startStep rejected on gen ${this.activeGenId}`);
+    if (!activeGen || !canStartStep(activeGen, this.steps, sessionId)) {
+      throw new KeelBoundaryError(
+        `startStep rejected on gen ${this.activeGenId} for session ${sessionId} (activeInSession=${countSessionSteps(this.steps, sessionId)})`,
+      );
     }
     const step: InFlightStep = {
       stepId: this.nextStepId++,
@@ -367,7 +403,7 @@ export class Vessel {
     if (inv) inv.abort();
   }
 
-  /** Transition 9: Finish an in-flight step, releasing its RCU generation pin. */
+  /** Transition 9: Finish an in-flight step, releasing its RCU generation pin and waking queued session turns. */
   finishStep(stepId: number): void {
     const exists = this.steps.find(s => s.stepId === stepId);
     if (!exists) {
@@ -380,28 +416,67 @@ export class Vessel {
       sessionId: exists.sessionId,
       detail: { stepId },
     });
+    this.drainSessionQueue(exists.sessionId);
   }
 
-  /** Transition 10: RCU reclamation — terminate an eligible generation's Worker isolate. */
-  async terminateGeneration(genId: number): Promise<void> {
+  /**
+   * Transition 10 (Phase 1 — synchronous): Reserve a generation for RCU reclamation (`reclaiming = true`).
+   * Executes synchronously before any `await` so overlapping rollbacks cannot select this generation.
+   */
+  beginTerminateGeneration(genId: number): void {
     const g = this.gens.get(genId);
-    if (!g || !canTerminateGeneration(g, this.activeGenId, this.rollbackGenId, this.swap, this.steps)) {
+    if (
+      !g ||
+      !canBeginTerminateGeneration(g, this.activeGenId, this.rollbackGenId, this.swap, this.steps)
+    ) {
       throw new KeelBoundaryError(
-        `terminateGeneration rejected for gen ${genId} (pinned=${countPinnedSteps(this.steps, genId)})`,
+        `beginTerminateGeneration rejected for gen ${genId} (pinned=${countPinnedSteps(this.steps, genId)})`,
       );
     }
-    if (this.useWorkers) {
-      await this.workers.terminateGeneration(genId);
+    this.gens.set(genId, { ...g, reclaiming: true });
+    this.log.append("gen_reclaiming", { genId });
+  }
+
+  /** Transition 11 (Phase 2 — async completion): Mark a reclaiming generation fully terminated. */
+  completeTerminateGeneration(genId: number): void {
+    const g = this.gens.get(genId);
+    if (!g || !canCompleteTerminateGeneration(g)) {
+      throw new KeelBoundaryError(`completeTerminateGeneration rejected for gen ${genId}`);
     }
-    this.gens.set(genId, { ...g, terminated: true });
+    this.gens.set(genId, { ...g, reclaiming: false, terminated: true });
     this.log.append("gen_terminated", { genId });
   }
 
-  /** Reclaim all generations currently eligible under `canTerminateGeneration`. */
+  /**
+   * Split-phase RCU reclamation:
+   *  1. Synchronously marks `genId` as `reclaiming = true` via `beginTerminateGeneration`
+   *     BEFORE awaiting Worker Thread shutdown.
+   *  2. Awaits `worker.terminate()`.
+   *  3. Marks `reclaiming = false, terminated = true` via `completeTerminateGeneration`.
+   */
+  async terminateGeneration(genId: number): Promise<void> {
+    this.beginTerminateGeneration(genId);
+    try {
+      if (this.useWorkers) {
+        await this.workers.terminateGeneration(genId);
+      }
+    } finally {
+      const cur = this.gens.get(genId);
+      if (cur && canCompleteTerminateGeneration(cur)) {
+        this.completeTerminateGeneration(genId);
+      }
+    }
+  }
+
+  /** Reclaim all generations currently eligible under `canBeginTerminateGeneration`. */
   async reclaimEligibleGenerations(): Promise<number[]> {
     const reclaimed: number[] = [];
-    for (const [gid, g] of [...this.gens.entries()]) {
-      if (canTerminateGeneration(g, this.activeGenId, this.rollbackGenId, this.swap, this.steps)) {
+    for (const gid of [...this.gens.keys()]) {
+      const g = this.gens.get(gid);
+      if (
+        g &&
+        canBeginTerminateGeneration(g, this.activeGenId, this.rollbackGenId, this.swap, this.steps)
+      ) {
         await this.terminateGeneration(gid);
         reclaimed.push(gid);
       }
@@ -409,12 +484,34 @@ export class Vessel {
     return reclaimed;
   }
 
-  // --- High-Level Pinned Execution & Self-Evolution Pipeline ---
+  // --- High-Level Pinned Execution (Per-Session Serialized, Cross-Session Concurrent) ---
+
+  private drainSessionQueue(sessionId: number): void {
+    if (this.isShutDown) return;
+    if (countSessionSteps(this.steps, sessionId) > 0) return;
+    const queue = this.sessionQueues.get(sessionId);
+    if (!queue || queue.length === 0) return;
+    while (queue.length > 0) {
+      const next = queue.shift()!;
+      if (!next.aborted) {
+        next.start();
+        break;
+      }
+    }
+    if (queue.length === 0) {
+      this.sessionQueues.delete(sessionId);
+    }
+  }
 
   /**
    * Execute a symbolic export inside the currently active generation, pinned via RCU.
-   * Returns both the step metadata and the promise so callers can interleave concurrent
-   * generation swaps while this step remains safely pinned to its starting generation.
+   *
+   * Same-session concurrency policy:
+   * - Enforces verified `SessionExclusionInv` (`countSessionSteps(steps, sessionId) <= 1`).
+   * - If `sessionId` is idle, pins and starts **synchronously** on `activeGenId`.
+   * - If `sessionId` already has an in-flight step, queues FIFO for `sessionId` and pins
+   *   to the latest `activeGenId` once the prior step finishes — so unrelated sessions keep
+   *   executing concurrently across generations without losing or clobbering transcript turns.
    */
   launchPinnedStep<T = unknown>(
     sessionId: number,
@@ -422,28 +519,125 @@ export class Vessel {
     payload: unknown,
     timeoutMs?: number,
   ): { step: InFlightStep; abort: () => void; promise: Promise<SymbolicCallOutcome<T>> } {
-    const step = this.startStep(sessionId);
-    const inv = this.workers.invoke<T>(step.genId, {
-      moduleId: target.moduleId,
-      exportName: target.exportName,
-      payload,
-      sessionId,
-      timeoutMs,
-    });
-    this.activeInvocations.set(step.stepId, inv as ActiveInvocation<unknown>);
+    const queue = this.sessionQueues.get(sessionId);
+    const canRunImmediately =
+      !this.isShutDown &&
+      countSessionSteps(this.steps, sessionId) === 0 &&
+      (!queue || queue.length === 0);
 
-    const promise = inv.promise.finally(() => {
-      // Only finish if not already finished externally
-      if (this.steps.some(s => s.stepId === step.stepId)) {
-        this.finishStep(step.stepId);
+    const runNow = (
+      handle: InFlightStep,
+      resolveOuter: (out: SymbolicCallOutcome<T>) => void,
+    ) => {
+      let realStep: InFlightStep;
+      try {
+        realStep = this.startStep(sessionId);
+      } catch (err) {
+        resolveOuter({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
       }
+      handle.stepId = realStep.stepId;
+      handle.genId = realStep.genId;
+      handle.status = realStep.status;
+
+      const inv = this.workers.invoke<T>(realStep.genId, {
+        moduleId: target.moduleId,
+        exportName: target.exportName,
+        payload,
+        sessionId,
+        timeoutMs,
+      });
+      this.activeInvocations.set(realStep.stepId, inv as ActiveInvocation<unknown>);
+
+      inv.promise.then(
+        (outcome) => {
+          if (this.steps.some(s => s.stepId === realStep.stepId)) {
+            this.finishStep(realStep.stepId);
+          }
+          resolveOuter(outcome);
+        },
+        (err) => {
+          if (this.steps.some(s => s.stepId === realStep.stepId)) {
+            this.finishStep(realStep.stepId);
+          }
+          resolveOuter({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        },
+      );
+    };
+
+    if (canRunImmediately) {
+      const handle: InFlightStep = {
+        stepId: -1,
+        sessionId,
+        genId: this.activeGenId,
+        status: "running",
+      };
+      let resolveOuter!: (out: SymbolicCallOutcome<T>) => void;
+      const promise = new Promise<SymbolicCallOutcome<T>>((resolve) => {
+        resolveOuter = resolve;
+      });
+      runNow(handle, resolveOuter);
+      return {
+        step: handle,
+        abort: () => {
+          if (this.steps.some(s => s.stepId === handle.stepId && s.status === "running")) {
+            this.abortStep(handle.stepId);
+          }
+        },
+        promise,
+      };
+    }
+
+    // Session busy: enqueue FIFO so same-session turns serialize cleanly across generation swaps
+    const handle: InFlightStep = {
+      stepId: -1,
+      sessionId,
+      genId: this.activeGenId,
+      status: "running",
+    };
+    let resolveOuter!: (out: SymbolicCallOutcome<T>) => void;
+    const promise = new Promise<SymbolicCallOutcome<T>>((resolve) => {
+      resolveOuter = resolve;
     });
+
+    if (this.isShutDown) {
+      resolveOuter({ ok: false, aborted: true, error: "Vessel shut down" });
+      return { step: handle, abort: () => {}, promise };
+    }
+
+    const entry: QueuedSessionTurn = {
+      aborted: false,
+      start: () => runNow(handle, resolveOuter),
+      cancel: (reason: string) => {
+        if (entry.aborted) return;
+        entry.aborted = true;
+        handle.status = "aborting";
+        resolveOuter({ ok: false, aborted: true, error: reason });
+      },
+    };
+
+    let list = this.sessionQueues.get(sessionId);
+    if (!list) {
+      list = [];
+      this.sessionQueues.set(sessionId, list);
+    }
+    list.push(entry);
 
     return {
-      step,
+      step: handle,
       abort: () => {
-        if (this.steps.some(s => s.stepId === step.stepId && s.status === "running")) {
-          this.abortStep(step.stepId);
+        if (handle.stepId < 0) {
+          entry.cancel("Step aborted before start");
+          return;
+        }
+        if (this.steps.some(s => s.stepId === handle.stepId && s.status === "running")) {
+          this.abortStep(handle.stepId);
         }
       },
       promise,
@@ -468,18 +662,72 @@ export class Vessel {
     return inv.promise;
   }
 
+  /** Run a declarative shadow check against cloned live session cells inside `candidateGenId`. */
+  private async runShadowCheck(
+    candidateGenId: number,
+    check: ShadowCheckSpec,
+  ): Promise<{ ok: boolean; error?: string; report?: Record<string, unknown> }> {
+    const sessionId = check.sessionId ?? 1;
+    const probeMessage = check.probeMessage ?? "shadow-replay-check";
+    const out = await this.invokeInGeneration<{
+      reply: string;
+      genId: number;
+      transcriptLen: number;
+      hookTrace: string[];
+    }>(
+      candidateGenId,
+      sessionId,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId, userMessage: probeMessage },
+      this.shadowTimeoutMs,
+    );
+    if (!out.ok) {
+      return { ok: false, error: out.error };
+    }
+    const { hookTrace, transcriptLen, reply } = out.value;
+    if (check.expectHookPrefix) {
+      const matched = Array.isArray(hookTrace) && hookTrace.some(h => h.startsWith(check.expectHookPrefix!));
+      if (!matched) {
+        return {
+          ok: false,
+          error: `Shadow check expected hook matching "${check.expectHookPrefix}", got ${JSON.stringify(hookTrace)}`,
+        };
+      }
+    }
+    if (check.expectNoHookPrefix) {
+      const matched = Array.isArray(hookTrace) && hookTrace.some(h => h.startsWith(check.expectNoHookPrefix!));
+      if (matched) {
+        return {
+          ok: false,
+          error: `Shadow check expected NO hook matching "${check.expectNoHookPrefix}", got ${JSON.stringify(hookTrace)}`,
+        };
+      }
+    }
+    if (typeof check.maxTranscriptLen === "number" && transcriptLen > check.maxTranscriptLen) {
+      return {
+        ok: false,
+        error: `Shadow check expected transcriptLen <= ${check.maxTranscriptLen}, got ${transcriptLen}`,
+      };
+    }
+    return {
+      ok: true,
+      report: { sessionId, probeMessage, hookTrace, transcriptLen, reply },
+    };
+  }
+
   /**
    * Full self-modification pipeline:
    *  1. Monotone capability check + referential well-formedness check (`stageGeneration`)
    *  2. Spawn isolated shadow Worker (`beginShadow`)
-   *  3. Run shadow replay / health verification under isolated cloned state cells & timeout
+   *  3. Run shadow replay / verification under isolated cloned state cells & timeout
    *  4. On pass: atomically flip `activeGenId` (`commitGeneration`) + reclaim old drained gens
-   *  5. On fail: abort swap + hard-terminate shadow Worker (`worker.terminate()`), leaving live gen untouched!
+   *  5. On fail OR throw: abort swap + hard-terminate shadow Worker (`worker.terminate()`), leaving live gen untouched!
    */
   async proposeAndEvolve(params: {
     proposerCaps: Set<string>;
     blueprint: GenerationBlueprint;
     shadowTest?: (vessel: Vessel, candidateGenId: number) => Promise<{ ok: boolean; error?: string }>;
+    shadowCheck?: ShadowCheckSpec;
   }): Promise<EvolutionOutcome> {
     const mods = toModuleSpecs(params.blueprint);
     const capsSafe = generationCapsSafe(params.proposerCaps, mods, PROPOSE_CAP, ROOT_CAP);
@@ -517,42 +765,83 @@ export class Vessel {
       };
     }
 
-    this.beginShadow(candId);
-
-    if (this.useWorkers) {
-      const boot = await this.workers.spawnGeneration(candId, params.blueprint, {
-        isShadow: true,
-        bootTimeoutMs: this.shadowTimeoutMs,
-      });
-      if (!boot.ok) {
+    const cleanupCandidate = async () => {
+      if (this.swap.tag !== "idle" && this.swap.candidateId === candId) {
         this.abortSwap();
-        await this.terminateGeneration(candId);
-        return { ok: false, genId: candId, stage: "boot_failed", reason: boot.error };
       }
+      const rec = this.gens.get(candId);
+      if (rec && !rec.terminated && !rec.reclaiming && this.activeGenId !== candId) {
+        await this.terminateGeneration(candId);
+      }
+    };
+
+    let shadowReport: Record<string, unknown> | undefined;
+    try {
+      this.beginShadow(candId);
+
+      if (this.useWorkers) {
+        const boot = await this.workers.spawnGeneration(candId, params.blueprint, {
+          isShadow: true,
+          bootTimeoutMs: this.shadowTimeoutMs,
+        });
+        if (!boot.ok) {
+          await cleanupCandidate();
+          return { ok: false, genId: candId, stage: "boot_failed", reason: boot.error };
+        }
+      }
+
+      if (params.shadowCheck) {
+        const checkRes = await this.runShadowCheck(candId, params.shadowCheck);
+        if (!checkRes.ok) {
+          await cleanupCandidate();
+          return {
+            ok: false,
+            genId: candId,
+            stage: "shadow_failed",
+            reason: checkRes.error ?? "Shadow check failed",
+          };
+        }
+        shadowReport = checkRes.report;
+      }
+
+      const runner = params.shadowTest ?? (!params.shadowCheck ? this.shadowRunner : undefined);
+      if (runner) {
+        const shadowRes = await runner(this, candId);
+        if (!shadowRes.ok) {
+          await cleanupCandidate();
+          return {
+            ok: false,
+            genId: candId,
+            stage: "shadow_failed",
+            reason: shadowRes.error ?? "Shadow verification failed",
+          };
+        }
+      }
+
+      this.markShadowPassed(candId);
+      this.commitGeneration(candId);
+    } catch (err) {
+      await cleanupCandidate();
+      return {
+        ok: false,
+        genId: candId,
+        stage: "shadow_failed",
+        reason: err instanceof Error ? err.message : String(err),
+      };
     }
 
-    const runner = params.shadowTest ?? this.shadowRunner;
-    if (runner) {
-      const shadowRes = await runner(this, candId);
-      if (!shadowRes.ok) {
-        this.abortSwap();
-        await this.terminateGeneration(candId);
-        return {
-          ok: false,
-          genId: candId,
-          stage: "shadow_failed",
-          reason: shadowRes.error ?? "Shadow verification failed",
-        };
-      }
-    }
-
-    this.markShadowPassed(candId);
-    this.commitGeneration(candId);
     await this.reclaimEligibleGenerations();
-    return { ok: true, genId: candId, stage: "committed" };
+    return { ok: true, genId: candId, stage: "committed", shadowReport };
   }
 
   async shutdown(): Promise<void> {
+    this.isShutDown = true;
+    for (const queue of this.sessionQueues.values()) {
+      for (const entry of queue) {
+        entry.cancel("Vessel shut down");
+      }
+    }
+    this.sessionQueues.clear();
     await this.workers.terminateAll();
   }
 
@@ -633,6 +922,12 @@ export class Vessel {
           return { callId: req.callId, ok: true, value: contribs };
         }
 
+        case "blueprint.get": {
+          const denied = requireCap(PROPOSE_CAP);
+          if (denied) return { callId: req.callId, ok: false, error: denied };
+          return { callId: req.callId, ok: true, value: structuredClone(bp) };
+        }
+
         case "protocol.invoke": {
           const protocolId = String(req.args.protocolId);
           const contribId = req.args.contribId ? String(req.args.contribId) : undefined;
@@ -664,9 +959,11 @@ export class Vessel {
             return { callId: req.callId, ok: false, error: "Nested evolution blocked in shadow mode" };
           }
           const blueprint = req.args.blueprint as GenerationBlueprint;
+          const shadowCheck = req.args.shadowCheck as ShadowCheckSpec | undefined;
           const outcome = await this.proposeAndEvolve({
             proposerCaps: callerCaps,
             blueprint,
+            shadowCheck,
           });
           return { callId: req.callId, ok: true, value: outcome };
         }

@@ -12,7 +12,7 @@
     "verify:tlc": "node scripts/verify.mjs tlc",
     "verify:mutate": "node scripts/verify.mjs mutate",
     "test:mbt": "node scripts/verify.mjs mbt",
-    "test:e2e": "node --test tests/vessel_e2e.spec.ts",
+    "test:e2e": "node scripts/verify.mjs e2e",
     "demo": "node demo/run-demo.ts",
     "verify": "node scripts/verify.mjs all"
   }

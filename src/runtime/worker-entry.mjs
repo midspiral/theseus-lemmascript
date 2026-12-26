@@ -17,11 +17,11 @@ let nextCapCallId = 1;
 /** @type {Map<number, AbortController>} */
 const activeAborts = new Map();
 
-function makeCapProxy(moduleId, sessionId, signal) {
+function makeCapProxy(moduleId, sessionId, invokeIsShadow, signal) {
   return Object.freeze({
     genId,
     sessionId,
-    isShadow,
+    isShadow: invokeIsShadow,
     moduleId,
     signal,
     call(op, args = {}) {
@@ -86,6 +86,7 @@ parentPort.on("message", async (msg) => {
 
   if (msg.type === "invoke") {
     const { invokeId, moduleId, exportName, payload, sessionId } = msg;
+    const invokeIsShadow = typeof msg.isShadow === "boolean" ? msg.isShadow : isShadow;
     const ctrl = new AbortController();
     activeAborts.set(invokeId, ctrl);
     try {
@@ -95,7 +96,7 @@ parentPort.on("message", async (msg) => {
       if (typeof fn !== "function") {
         throw new Error(`Export "${exportName}" not found on module "${moduleId}" in generation ${genId}`);
       }
-      const cap = makeCapProxy(moduleId, sessionId, ctrl.signal);
+      const cap = makeCapProxy(moduleId, sessionId, invokeIsShadow, ctrl.signal);
       const value = await fn(payload, cap);
       parentPort.postMessage({ type: "result", invokeId, ok: true, value });
     } catch (err) {

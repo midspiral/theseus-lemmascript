@@ -40,6 +40,7 @@ function extractSpecState(decoded: Record<string, unknown>): ProjectedState {
       capsSafe: Boolean(v.capsSafe),
       shadowPassed: Boolean(v.shadowPassed),
       committed: Boolean(v.committed),
+      reclaiming: Boolean(v.reclaiming),
       terminated: Boolean(v.terminated),
     });
   }
@@ -78,6 +79,7 @@ function projectVessel(vessel: Vessel): ProjectedState {
 
 function createVesselDriver(useWorkers: boolean) {
   let vessel!: Vessel;
+  const pendingTerminations = new Map<number, Promise<void>>();
   const bootstrap = createBootstrapBlueprint();
   const minimalWorkerBp = {
     modules: [
@@ -99,6 +101,8 @@ function createVesselDriver(useWorkers: boolean) {
     async step(action: string, picks: Record<string, unknown>) {
       switch (action) {
         case "init": {
+          await Promise.allSettled([...pendingTerminations.values()]);
+          pendingTerminations.clear();
           if (vessel) await vessel.shutdown();
           vessel = new Vessel(useWorkers ? minimalWorkerBp : bootstrap, { useWorkers });
           if (useWorkers) await vessel.boot();
@@ -146,7 +150,6 @@ function createVesselDriver(useWorkers: boolean) {
         case "startStep": {
           const step = vessel.startStep(Number(picks.sessionId));
           if (useWorkers) {
-            // Confirm live invocation executes cleanly on the pinned Worker isolate
             const out = await vessel.invokeInGeneration(
               step.genId,
               step.sessionId,
@@ -171,9 +174,24 @@ function createVesselDriver(useWorkers: boolean) {
           vessel.finishStep(step.stepId);
           return;
         }
-        case "terminateGeneration": {
+        case "beginTerminateGeneration": {
           const gid = Number(picks.gid);
-          await vessel.terminateGeneration(gid);
+          vessel.beginTerminateGeneration(gid);
+          if (useWorkers) {
+            // Kick off real Worker termination WITHOUT awaiting — allows rollbacks & upgrades
+            // to interleave BEFORE `completeTerminateGeneration` runs!
+            pendingTerminations.set(gid, vessel.workers.terminateGeneration(gid));
+          }
+          return;
+        }
+        case "completeTerminateGeneration": {
+          const gid = Number(picks.gid);
+          const pending = pendingTerminations.get(gid);
+          if (pending) {
+            await pending;
+            pendingTerminations.delete(gid);
+          }
+          vessel.completeTerminateGeneration(gid);
           if (useWorkers) {
             assert.equal(vessel.workers.isAlive(gid), false, `Worker ${gid} must be terminated`);
           }
@@ -187,6 +205,8 @@ function createVesselDriver(useWorkers: boolean) {
       return projectVessel(vessel);
     },
     async cleanup() {
+      await Promise.allSettled([...pendingTerminations.values()]);
+      pendingTerminations.clear();
       if (vessel) await vessel.shutdown();
     },
   };
@@ -202,10 +222,11 @@ const ALL_ACTIONS = [
   "startStep",
   "abortStep",
   "finishStep",
-  "terminateGeneration",
+  "beginTerminateGeneration",
+  "completeTerminateGeneration",
 ];
 
-test("Live Quint MBT against Vessel control plane (60 traces, all 10 actions)", async () => {
+test("Live Quint MBT against Vessel control plane (60 traces, all 11 actions incl. split-phase reclaim)", async () => {
   const report = await runQuintMBT<ProjectedState>({
     spec: SPEC_PATH,
     main: "keel",
@@ -228,15 +249,15 @@ test("Live Quint MBT against Vessel control plane (60 traces, all 10 actions)", 
   );
 });
 
-test("Live Quint MBT against real Node Worker Threads (12 traces, real isolate spawn/invoke/terminate)", async () => {
+test("Live Quint MBT against real Node Worker Threads (16 traces, overlapping async worker reclamation)", async () => {
   const drivers: Array<ReturnType<typeof createVesselDriver>> = [];
   try {
     const report = await runQuintMBT<ProjectedState>({
       spec: SPEC_PATH,
       main: "keel",
       invariant: "KeelSafety",
-      nTraces: 12,
-      maxSteps: 18,
+      nTraces: 16,
+      maxSteps: 22,
       seed: "0x735e02",
       backend: "typescript",
       decode: { bigint: "number", sets: "set", maps: "map" },
@@ -247,7 +268,7 @@ test("Live Quint MBT against real Node Worker Threads (12 traces, real isolate s
       },
       extractSpecState,
     });
-    assert.equal(report.tracesReplayed, 12);
+    assert.equal(report.tracesReplayed, 16);
     console.log(
       `[MBT real-workers] ${report.tracesReplayed} traces, ${report.totalSteps} steps, actions:`,
       report.actionCounts,

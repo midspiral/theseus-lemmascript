@@ -1,5 +1,7 @@
 // Multi-actor concurrent protocol specification for Theseus ("keel").
 // Imports verified contracts directly from `src/kernel/keel.ts` via `keel.contracts.qnt`.
+// Explicitly models split-phase asynchronous Worker reclamation (`beginTerminateGeneration`
+// followed arbitrarily later by `completeTerminateGeneration`) and same-session exclusion.
 module keel {
   import keel_contracts.* from "../src/kernel/keel.contracts"
 
@@ -30,7 +32,7 @@ module keel {
   var nextStepId: int
   var logLen: int
 
-  // Ghost safety-oracle flags (always false under sound contracts; tripped by contract mutations / bugs)
+  // Ghost safety-oracle flag (always false under sound contracts; tripped by contract mutations / bugs)
   var badTransition: bool
 
   pure def bootstrapGen: GenRecord = {
@@ -40,6 +42,7 @@ module keel {
     capsSafe: true,
     shadowPassed: true,
     committed: true,
+    reclaiming: false,
     terminated: false,
   }
 
@@ -82,6 +85,7 @@ module keel {
         capsSafe: expectedCapsSafe,
         shadowPassed: false,
         committed: false,
+        reclaiming: false,
         terminated: false,
       }
       all {
@@ -124,6 +128,7 @@ module keel {
       SwapPhase_is_shadow(swap),
       candId.in(gens.keys()),
       not(gens.get(candId).shadowPassed),
+      not(gens.get(candId).reclaiming),
       not(gens.get(candId).terminated),
       gens' = gens.put(candId, { ...gens.get(candId), shadowPassed: true }),
       nextGenId' = nextGenId,
@@ -149,6 +154,7 @@ module keel {
       cand.capsSafe and
       cand.shadowPassed and
       not(cand.committed) and
+      not(cand.reclaiming) and
       not(cand.terminated)
     all {
       allowed,
@@ -182,20 +188,24 @@ module keel {
     }
   }
 
-  // 6. Unbrickable rollback to the live rollback anchor (falling back to bootstrap keel gen 0 after intermediate reclamation)
+  // 6. Unbrickable rollback to the live rollback anchor (falls back to Gen 0 if parent is reclaiming or terminated)
   action rollbackGeneration: bool = {
     nondet targetId = gens.keys().oneOf()
     val activeGen = gens.get(activeGenId)
     val targetGen = gens.get(targetId)
     nondet allowed = canRollback_valid(swap, activeGen, targetGen, rollbackGenId).oneOf()
-    val parentAlive = targetGen.parentId.in(gens.keys()) and not(gens.get(targetGen.parentId).terminated)
-    val nextRb = nextRollbackAnchor(targetGen, parentAlive)
+    val parentExists = targetGen.parentId.in(gens.keys())
+    val parentRec = if (parentExists) gens.get(targetGen.parentId) else bootstrapGen
+    nondet parentAnchorOk = canUseAsRollbackAnchor_valid(parentRec).oneOf()
+    val parentUsable = parentExists and parentAnchorOk
+    val nextRb = nextRollbackAnchor(targetGen, parentUsable)
     val trulyAllowed =
       SwapPhase_is_idle(swap) and
       (activeGen.genId != targetGen.genId) and
       (targetGen.genId == rollbackGenId) and
       (rollbackGenId >= 0) and
       targetGen.committed and
+      not(targetGen.reclaiming) and
       not(targetGen.terminated) and
       targetGen.wellFormed and
       targetGen.capsSafe
@@ -213,16 +223,18 @@ module keel {
     }
   }
 
-  // 7. Start an agent effect step pinned to the current activeGenId (RCU read-side section)
+  // 7. Start an agent effect step pinned to `activeGenId` (enforces same-session exclusion across generations)
   action startStep: bool = {
     nondet sessionId = SESSIONS.oneOf()
     val activeGen = gens.get(activeGenId)
-    nondet allowed = canStartStep_valid(activeGen).oneOf()
+    nondet allowed = canStartStep_valid(activeGen, steps, sessionId).oneOf()
     val trulyAllowed =
       activeGen.committed and
+      not(activeGen.reclaiming) and
       not(activeGen.terminated) and
       activeGen.wellFormed and
-      activeGen.capsSafe
+      activeGen.capsSafe and
+      (countSessionSteps(steps, sessionId) == 0)
     all {
       nextStepId <= MAX_STEPS,
       allowed,
@@ -267,7 +279,7 @@ module keel {
     }
   }
 
-  // 9. Complete (or finish aborting) an in-flight step, releasing its RCU pin
+  // 9. Complete (or finish aborting) an in-flight step, releasing its RCU pin and session slot
   action finishStep: bool = {
     nondet idx = steps.indices().oneOf()
     val target = steps[idx]
@@ -287,12 +299,14 @@ module keel {
     }
   }
 
-  // 10. RCU reclamation: terminate a worker generation once inactive, not bootstrap keel, not rollback anchor, not candidate, and 0 pinned steps
-  action terminateGeneration: bool = {
+  // 10. Split-phase RCU reclamation (Phase 1 — synchronous control-plane reservation):
+  //     marks `reclaiming = true` BEFORE async Worker shutdown yields to other actions!
+  action beginTerminateGeneration: bool = {
     nondet gid = gens.keys().oneOf()
     val g = gens.get(gid)
-    nondet allowed = canTerminateGeneration_valid(g, activeGenId, rollbackGenId, swap, steps).oneOf()
+    nondet allowed = canBeginTerminateGeneration_valid(g, activeGenId, rollbackGenId, swap, steps).oneOf()
     val trulyAllowed =
+      not(g.reclaiming) and
       not(g.terminated) and
       (g.genId != 0) and
       (g.genId != activeGenId) and
@@ -301,7 +315,28 @@ module keel {
       steps.indices().forall(i => steps[i].genId != g.genId)
     all {
       allowed,
-      gens' = gens.put(gid, { ...g, terminated: true }),
+      gens' = gens.put(gid, { ...g, reclaiming: true }),
+      nextGenId' = nextGenId,
+      activeGenId' = activeGenId,
+      rollbackGenId' = rollbackGenId,
+      swap' = swap,
+      steps' = steps,
+      nextStepId' = nextStepId,
+      logLen' = logLen + 1,
+      badTransition' = badTransition or not(trulyAllowed),
+    }
+  }
+
+  // 11. Split-phase RCU reclamation (Phase 2 — async Worker shutdown completion):
+  //     interleaves arbitrarily with rollbacks, upgrades, and steps!
+  action completeTerminateGeneration: bool = {
+    nondet gid = gens.keys().oneOf()
+    val g = gens.get(gid)
+    nondet allowed = canCompleteTerminateGeneration_valid(g).oneOf()
+    val trulyAllowed = g.reclaiming and not(g.terminated)
+    all {
+      allowed,
+      gens' = gens.put(gid, { ...g, reclaiming: false, terminated: true }),
       nextGenId' = nextGenId,
       activeGenId' = activeGenId,
       rollbackGenId' = rollbackGenId,
@@ -323,46 +358,47 @@ module keel {
     startStep,
     abortStep,
     finishStep,
-    terminateGeneration,
+    beginTerminateGeneration,
+    completeTerminateGeneration,
   }
 
   // --- Global System Safety Invariants ---
 
-  // I1. Active generation always exists, is committed, alive, well-formed, and capability-safe.
+  // I1. Active generation always exists, is committed, live (not reclaiming/terminated), well-formed, and capability-safe.
   val ActiveGenSoundInv =
     activeGenId.in(gens.keys()) and
     val ag = gens.get(activeGenId)
-    ag.committed and not(ag.terminated) and ag.wellFormed and ag.capsSafe and ag.shadowPassed
+    ag.committed and not(ag.reclaiming) and not(ag.terminated) and ag.wellFormed and ag.capsSafe and ag.shadowPassed
 
-  // I2. Unbrickable rollback: bootstrap keel (gen 0) is ALWAYS alive, and whenever activeGenId != 0,
-  //     rollbackGenId points to a distinct committed, alive, well-formed, caps-safe generation.
+  // I2. Unbrickable rollback: bootstrap keel (gen 0) is ALWAYS live (never reclaiming or terminated),
+  //     and whenever activeGenId != 0, rollbackGenId points to a distinct committed, live, well-formed, caps-safe generation.
   val UnbrickableRollbackInv =
-    0.in(gens.keys()) and not(gens.get(0).terminated) and
+    0.in(gens.keys()) and not(gens.get(0).reclaiming) and not(gens.get(0).terminated) and
     ((activeGenId != 0) implies (
       rollbackGenId >= 0 and
       rollbackGenId != activeGenId and
       rollbackGenId.in(gens.keys()) and
       val rg = gens.get(rollbackGenId)
-      rg.committed and not(rg.terminated) and rg.wellFormed and rg.capsSafe
+      rg.committed and not(rg.reclaiming) and not(rg.terminated) and rg.wellFormed and rg.capsSafe
     )) and
     ((activeGenId == 0) implies (rollbackGenId == -1))
 
-  // I3. RCU 2-version pinning safety: EVERY in-flight step is pinned to a committed, alive, well-formed, caps-safe generation.
+  // I3. RCU 2-version pinning safety: EVERY in-flight step is pinned to a committed, live, well-formed, caps-safe generation.
   val RcuPinningInv =
     steps.indices().forall(i =>
       val gid = steps[i].genId
       gid.in(gens.keys()) and
       val g = gens.get(gid)
-      g.committed and not(g.terminated) and g.wellFormed and g.capsSafe
+      g.committed and not(g.reclaiming) and not(g.terminated) and g.wellFormed and g.capsSafe
     )
 
-  // I4. Shadow isolation: any active staged/shadow swap points to an existing, uncommitted, alive, well-formed, caps-safe candidate.
+  // I4. Shadow isolation: any active staged/shadow swap points to an existing, uncommitted, live, well-formed, caps-safe candidate.
   val SwapCandidateInv =
     not(SwapPhase_is_idle(swap)) implies (
       val cid = SwapPhase_candidateId(swap)
       cid.in(gens.keys()) and
       val cg = gens.get(cid)
-      not(cg.committed) and not(cg.terminated) and cg.wellFormed and cg.capsSafe
+      not(cg.committed) and not(cg.reclaiming) and not(cg.terminated) and cg.wellFormed and cg.capsSafe
     )
 
   // I5. Monotone capability & well-formedness discipline across ALL committed generations.
@@ -372,7 +408,26 @@ module keel {
       g.committed implies (g.wellFormed and g.capsSafe and g.shadowPassed)
     )
 
-  // I6. No contract-weakening / illegal transition ever fired.
+  // I6. Same-session exclusion: at most ONE in-flight step per session across ALL generations simultaneously.
+  val SessionExclusionInv =
+    SESSIONS.forall(sid => countSessionSteps(steps, sid) <= 1)
+
+  // I7. Reclaiming exclusivity: any generation undergoing async Worker shutdown is strictly disjoint
+  //     from Gen 0, activeGenId, rollbackGenId, any swap candidate, and all pinned in-flight steps.
+  val ReclaimingExclusiveInv =
+    gens.keys().forall(gid =>
+      val g = gens.get(gid)
+      g.reclaiming implies (
+        not(g.terminated) and
+        (gid != 0) and
+        (gid != activeGenId) and
+        (gid != rollbackGenId) and
+        (SwapPhase_is_idle(swap) or (SwapPhase_candidateId(swap) != gid)) and
+        (countPinnedSteps(steps, gid) == 0)
+      )
+    )
+
+  // I8. No contract-weakening / illegal transition ever fired.
   val NoBadTransitionInv = not(badTransition)
 
   // Combined safety invariant checked exhaustively by TLC and challenged by `lemmascript-quint mutate`.
@@ -382,5 +437,7 @@ module keel {
     RcuPinningInv and
     SwapCandidateInv and
     CommittedSoundInv and
+    SessionExclusionInv and
+    ReclaimingExclusiveInv and
     NoBadTransitionInv
 }
