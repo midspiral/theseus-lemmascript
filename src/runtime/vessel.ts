@@ -28,7 +28,12 @@ import {
   type ProtocolDef,
 } from "../kernel/protocols.ts";
 import { DurableVoyageLog } from "./log.ts";
-import { WorkerThreadRuntime, type ActiveInvocation } from "./worker-driver.ts";
+import {
+  DEFAULT_ABORT_GRACE_MS,
+  WorkerThreadRuntime,
+  type ActiveInvocation,
+  type HostCapContext,
+} from "./worker-driver.ts";
 import type {
   GenerationBlueprint,
   HostCapCall,
@@ -59,6 +64,7 @@ export interface EvolutionOutcome {
   ok: boolean;
   genId?: number;
   stage:
+    | "aborted"
     | "rejected_stale"
     | "rejected_caps"
     | "rejected_wellformed"
@@ -81,6 +87,8 @@ export interface VesselOptions {
   shadowTimeoutMs?: number;
   /** Worker Thread startup/boot timeout in ms (kept independent from `shadowTimeoutMs`). */
   bootTimeoutMs?: number;
+  /** Grace period (ms) for cooperative Worker cleanup after abort/timeout before forced settlement (default 300ms). */
+  abortGraceMs?: number;
 }
 
 interface QueuedSessionTurn {
@@ -132,6 +140,7 @@ export class Vessel {
   private readonly shadowRunner?: VesselOptions["shadowRunner"];
   private readonly shadowTimeoutMs: number;
   private readonly bootTimeoutMs: number;
+  private readonly abortGraceMs: number;
 
   constructor(bootstrapBlueprint: GenerationBlueprint, options: VesselOptions = {}) {
     this.log = new DurableVoyageLog(options.logPath);
@@ -140,8 +149,10 @@ export class Vessel {
     this.shadowRunner = options.shadowRunner;
     this.shadowTimeoutMs = options.shadowTimeoutMs ?? 1500;
     this.bootTimeoutMs = options.bootTimeoutMs ?? 5000;
-    this.workers = new WorkerThreadRuntime((genId, isShadow, req) =>
-      this.handleCapCall(genId, isShadow, req),
+    this.abortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
+    this.workers = new WorkerThreadRuntime(
+      (ctx, req) => this.handleCapCall(ctx, req),
+      { abortGraceMs: this.abortGraceMs },
     );
 
     const mods = toModuleSpecs(bootstrapBlueprint);
@@ -675,6 +686,7 @@ export class Vessel {
     target: { moduleId: string; exportName: string },
     payload: unknown,
     timeoutMs?: number,
+    parentInvokeId?: number,
   ): Promise<SymbolicCallOutcome<T>> {
     const inv = this.workers.invoke<T>(genId, {
       moduleId: target.moduleId,
@@ -682,6 +694,7 @@ export class Vessel {
       payload,
       sessionId,
       timeoutMs,
+      parentInvokeId,
     });
     return inv.promise;
   }
@@ -690,21 +703,41 @@ export class Vessel {
   private async runShadowCheck(
     candidateGenId: number,
     check: ShadowCheckSpec,
+    abortSignal?: AbortSignal,
   ): Promise<{ ok: boolean; error?: string; report?: Record<string, unknown> }> {
+    if (abortSignal?.aborted) {
+      return { ok: false, error: "Proposal aborted before shadow check" };
+    }
     const sessionId = check.sessionId ?? 1;
     const probeMessage = check.probeMessage ?? "shadow-replay-check";
-    const out = await this.invokeInGeneration<{
+    const inv = this.workers.invoke<{
       reply: string;
       genId: number;
       transcriptLen: number;
       hookTrace: string[];
-    }>(
-      candidateGenId,
+    }>(candidateGenId, {
+      moduleId: "core-agent",
+      exportName: "runTurn",
+      payload: { sessionId, userMessage: probeMessage },
       sessionId,
-      { moduleId: "core-agent", exportName: "runTurn" },
-      { sessionId, userMessage: probeMessage },
-      this.shadowTimeoutMs,
-    );
+      timeoutMs: this.shadowTimeoutMs,
+    });
+    const onAbort = () => inv.abort("Proposal aborted during shadow check");
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+    let out: SymbolicCallOutcome<{
+      reply: string;
+      genId: number;
+      transcriptLen: number;
+      hookTrace: string[];
+    }>;
+    try {
+      out = await inv.promise;
+    } finally {
+      abortSignal?.removeEventListener("abort", onAbort);
+    }
+    if (abortSignal?.aborted) {
+      return { ok: false, error: "Proposal aborted during shadow check" };
+    }
     if (!out.ok) {
       return { ok: false, error: out.error };
     }
@@ -753,7 +786,16 @@ export class Vessel {
     baseGenId?: number;
     shadowTest?: (vessel: Vessel, candidateGenId: number) => Promise<{ ok: boolean; error?: string }>;
     shadowCheck?: ShadowCheckSpec;
+    abortSignal?: AbortSignal;
   }): Promise<EvolutionOutcome> {
+    if (params.abortSignal?.aborted) {
+      return {
+        ok: false,
+        stage: "aborted",
+        reason: "Originating invocation was aborted before staging",
+      };
+    }
+
     const baseGenId = params.baseGenId ?? this.activeGenId;
     if (baseGenId !== this.activeGenId) {
       return {
@@ -810,6 +852,21 @@ export class Vessel {
       }
     };
 
+    const abortedOutcome = async (when: string): Promise<EvolutionOutcome> => {
+      await cleanupCandidate();
+      return {
+        ok: false,
+        genId: candId,
+        stage: "aborted",
+        reason: `Originating invocation aborted ${when}; candidate ${candId} was not committed`,
+      };
+    };
+
+    const onOriginAbort = () => {
+      this.workers.cancelGenerationInvocations(candId, "Originating proposal invocation aborted");
+    };
+    params.abortSignal?.addEventListener("abort", onOriginAbort, { once: true });
+
     let shadowReport: Record<string, unknown> | undefined;
     try {
       this.beginShadow(candId);
@@ -819,17 +876,21 @@ export class Vessel {
           isShadow: true,
           bootTimeoutMs: this.bootTimeoutMs,
         });
+        if (params.abortSignal?.aborted) return await abortedOutcome("during candidate boot");
         if (!boot.ok) {
           await cleanupCandidate();
           return { ok: false, genId: candId, stage: "boot_failed", reason: boot.error };
         }
       }
 
+      if (params.abortSignal?.aborted) return await abortedOutcome("before shadow verification");
+
       // Host shadowRunner ALWAYS runs (cannot be disabled by agent-supplied shadowCheck).
       // Each verifier runs against a fresh isolated clone of live session cells.
       if (this.shadowRunner) {
         this.shadowCells.set(candId, this.log.cloneCellsForShadow());
         const hostRes = await this.shadowRunner(this, candId);
+        if (params.abortSignal?.aborted) return await abortedOutcome("during host shadow verification");
         if (!hostRes.ok) {
           await cleanupCandidate();
           return {
@@ -844,6 +905,7 @@ export class Vessel {
       if (params.shadowTest) {
         this.shadowCells.set(candId, this.log.cloneCellsForShadow());
         const callerRes = await params.shadowTest(this, candId);
+        if (params.abortSignal?.aborted) return await abortedOutcome("during shadow test");
         if (!callerRes.ok) {
           await cleanupCandidate();
           return {
@@ -857,7 +919,8 @@ export class Vessel {
 
       if (params.shadowCheck) {
         this.shadowCells.set(candId, this.log.cloneCellsForShadow());
-        const checkRes = await this.runShadowCheck(candId, params.shadowCheck);
+        const checkRes = await this.runShadowCheck(candId, params.shadowCheck, params.abortSignal);
+        if (params.abortSignal?.aborted) return await abortedOutcome("during shadow check");
         if (!checkRes.ok) {
           await cleanupCandidate();
           return {
@@ -870,16 +933,29 @@ export class Vessel {
         shadowReport = checkRes.report;
       }
 
+      // Final synchronous abort check right before committing.
+      if (params.abortSignal?.aborted) return await abortedOutcome("before commit");
+
       this.markShadowPassed(candId);
       this.commitGeneration(candId);
     } catch (err) {
       await cleanupCandidate();
+      if (params.abortSignal?.aborted) {
+        return {
+          ok: false,
+          genId: candId,
+          stage: "aborted",
+          reason: "Originating invocation aborted during evolution",
+        };
+      }
       return {
         ok: false,
         genId: candId,
         stage: "shadow_failed",
         reason: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      params.abortSignal?.removeEventListener("abort", onOriginAbort);
     }
 
     await this.reclaimEligibleGenerations();
@@ -900,10 +976,13 @@ export class Vessel {
   // --- Host Capability Membrane (enforces Dafny-verified `canAuthorize` on every Worker call) ---
 
   private async handleCapCall(
-    genId: number,
-    isShadow: boolean,
+    ctx: HostCapContext,
     req: HostCapCall,
   ): Promise<HostCapReply> {
+    const { genId, isShadow, invokeId, signal } = ctx;
+    if (signal.aborted || this.workers.isInvocationFenced(invokeId)) {
+      return { callId: req.callId, ok: false, error: "Capability denied: invocation is aborted/fenced" };
+    }
     const bp = this.blueprints.get(genId);
     if (!bp) return { callId: req.callId, ok: false, error: `Unknown generation ${genId}` };
     const mod = bp.modules.find(m => m.id === req.moduleId);
@@ -997,7 +1076,11 @@ export class Vessel {
             { moduleId: chosen.target.moduleId, exportName: chosen.target.exportName },
             req.args.payload,
             isShadow ? this.shadowTimeoutMs : undefined,
+            invokeId,
           );
+          if (signal.aborted || this.workers.isInvocationFenced(invokeId)) {
+            return { callId: req.callId, ok: false, error: "Capability denied: invocation is aborted/fenced" };
+          }
           if (!outcome.ok) {
             return { callId: req.callId, ok: false, error: outcome.error };
           }
@@ -1012,13 +1095,14 @@ export class Vessel {
           }
           const blueprint = req.args.blueprint as GenerationBlueprint;
           const shadowCheck = req.args.shadowCheck as ShadowCheckSpec | undefined;
-          // Bind proposal to the authenticated proposing Worker's `genId` so stale proposals
-          // after a rollback or concurrent upgrade are rejected by verified `canStageGeneration`.
+          // Bind proposal to the authenticated proposing Worker's `genId` AND pass its host
+          // AbortSignal so an already-started proposal aborted during shadow can never commit.
           const outcome = await this.proposeAndEvolve({
             proposerCaps: callerCaps,
             baseGenId: genId,
             blueprint,
             shadowCheck,
+            abortSignal: signal,
           });
           return { callId: req.callId, ok: true, value: outcome };
         }

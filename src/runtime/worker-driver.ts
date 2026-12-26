@@ -12,49 +12,80 @@ import type {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_ENTRY = join(__dirname, "worker-entry.mjs");
 
+export const DEFAULT_ABORT_GRACE_MS = 300;
+
 export interface ActiveInvocation<T = unknown> {
   invokeId: number;
   genId: number;
-  abort(): void;
+  abort(reason?: string): void;
   promise: Promise<SymbolicCallOutcome<T>>;
 }
 
+export interface HostCapContext {
+  genId: number;
+  isShadow: boolean;
+  invokeId: number;
+  signal: AbortSignal;
+}
+
 export type HostCapHandler = (
-  genId: number,
-  isShadow: boolean,
+  ctx: HostCapContext,
   req: HostCapCall,
 ) => Promise<HostCapReply>;
+
+interface PendingInvocation {
+  invokeId: number;
+  genId: number;
+  parentInvokeId?: number;
+  children: Set<number>;
+  fenced: boolean;
+  settled: boolean;
+  abortReason: string;
+  hostAbort: AbortController;
+  resolve: (outcome: SymbolicCallOutcome<unknown>) => void;
+  timeoutTimer?: NodeJS.Timeout;
+  graceTimer?: NodeJS.Timeout;
+  abortGraceMs: number;
+}
 
 interface WorkerSlot {
   genId: number;
   isShadow: boolean;
   worker: Worker;
   terminated: boolean;
-  pending: Map<
-    number,
-    {
-      resolve: (outcome: SymbolicCallOutcome<unknown>) => void;
-      timer?: NodeJS.Timeout;
-    }
-  >;
+  pending: Map<number, PendingInvocation>;
+  /** Permanently records every fenced/cancelled invokeId on this Worker so late cap_reqs are rejected. */
+  fencedInvokes: Set<number>;
 }
 
 /**
  * Layer 4 execution boundary: runs each generation inside its own isolated
  * Node Worker Thread (separate V8 isolate & heap) with zero shared closures.
- * Terminating a generation hard-kills its Worker via `worker.terminate()`,
- * reclaiming leaked timers, infinite loops, and memory by construction.
+ *
+ * Cancellation & fencing guarantees (runtime shell):
+ * - Explicit `abort()` and `timeoutMs` both invoke the same `cancelInvocationTree()` path:
+ *   the invocation and all nested descendant invocations are fenced IMMEDIATELY (host effects
+ *   are rejected before the grace window starts), their host `AbortSignal`s fire synchronously
+ *   (so in-flight async host ops like `evolve.propose` abort before commit), and `{ type: "abort" }`
+ *   is posted to every Worker in the tree.
+ * - If an uncooperative Worker ignores `cap.signal`, the invocation force-settles as aborted
+ *   after `abortGraceMs` (default 300ms). Forced settlement revokes host-effect access via fencing,
+ *   while the underlying JS computation may persist in the Worker isolate until generation
+ *   reclamation calls `worker.terminate()`.
  */
 export class WorkerThreadRuntime {
   private slots = new Map<number, WorkerSlot>();
+  private invocations = new Map<number, PendingInvocation>();
   private nextInvokeId = 1;
   private capHandler: HostCapHandler;
+  private readonly defaultAbortGraceMs: number;
 
-  constructor(capHandler: HostCapHandler) {
+  constructor(capHandler: HostCapHandler, options: { abortGraceMs?: number } = {}) {
     this.capHandler = capHandler;
+    this.defaultAbortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
   }
 
-  /** Spawn an isolated Worker Thread for `genId` and boot its module bundles. */
+  /** Spawn an isolated Worker Thread for `genId`, boot modules, and verify contribution exports. */
   async spawnGeneration(
     genId: number,
     blueprint: GenerationBlueprint,
@@ -71,6 +102,12 @@ export class WorkerThreadRuntime {
           filePath: m.filePath,
           source: m.source,
         })),
+        requiredExports: blueprint.contributions.map(c => ({
+          contribId: c.id,
+          protocolId: c.protocolId,
+          moduleId: c.target.moduleId,
+          exportName: c.target.exportName,
+        })),
       },
     });
 
@@ -80,6 +117,7 @@ export class WorkerThreadRuntime {
       worker,
       terminated: false,
       pending: new Map(),
+      fencedInvokes: new Set(),
     };
     this.slots.set(genId, slot);
 
@@ -108,7 +146,32 @@ export class WorkerThreadRuntime {
           return;
         }
         if (msg.type === "cap_req") {
-          void this.capHandler(genId, slot.isShadow, msg.req)
+          const invokeId = msg.req.invokeId;
+          const inv = slot.pending.get(invokeId);
+          // Immediate fence check: reject any cap_req from a fenced, cancelled, or unknown invocation.
+          if (!inv || inv.fenced || inv.settled || slot.fencedInvokes.has(invokeId)) {
+            if (!slot.terminated) {
+              worker.postMessage({
+                type: "cap_res",
+                res: {
+                  callId: msg.req.callId,
+                  ok: false,
+                  error: "Capability denied: invocation is aborted/fenced",
+                },
+              });
+            }
+            return;
+          }
+
+          void this.capHandler(
+            {
+              genId,
+              isShadow: slot.isShadow,
+              invokeId,
+              signal: inv.hostAbort.signal,
+            },
+            msg.req,
+          )
             .then((res) => {
               if (!slot.terminated) {
                 worker.postMessage({ type: "cap_res", res });
@@ -130,13 +193,19 @@ export class WorkerThreadRuntime {
         }
         if (msg.type === "result") {
           const entry = slot.pending.get(msg.invokeId);
-          if (!entry) return;
-          slot.pending.delete(msg.invokeId);
-          if (entry.timer) clearTimeout(entry.timer);
+          if (!entry || entry.settled) return;
+          if (entry.fenced) {
+            this.settleInvocation(entry, {
+              ok: false,
+              aborted: true,
+              error: entry.abortReason,
+            });
+            return;
+          }
           if (msg.ok) {
-            entry.resolve({ ok: true, value: msg.value });
+            this.settleInvocation(entry, { ok: true, value: msg.value });
           } else {
-            entry.resolve({
+            this.settleInvocation(entry, {
               ok: false,
               error: msg.error ?? "Invocation failed",
               aborted: msg.aborted,
@@ -177,6 +246,15 @@ export class WorkerThreadRuntime {
     return !!slot && !slot.terminated;
   }
 
+  isInvocationFenced(invokeId: number): boolean {
+    const inv = this.invocations.get(invokeId);
+    if (inv) return inv.fenced;
+    for (const slot of this.slots.values()) {
+      if (slot.fencedInvokes.has(invokeId)) return true;
+    }
+    return false;
+  }
+
   /** Invoke a symbolic export `{ moduleId, exportName }` inside `genId`'s Worker Thread. */
   invoke<T = unknown>(
     genId: number,
@@ -186,10 +264,14 @@ export class WorkerThreadRuntime {
       payload: unknown;
       sessionId: number;
       timeoutMs?: number;
+      parentInvokeId?: number;
+      abortGraceMs?: number;
     },
   ): ActiveInvocation<T> {
     const slot = this.slots.get(genId);
     const invokeId = this.nextInvokeId++;
+    const abortGraceMs = params.abortGraceMs ?? this.defaultAbortGraceMs;
+
     if (!slot || slot.terminated) {
       return {
         invokeId,
@@ -202,29 +284,52 @@ export class WorkerThreadRuntime {
       };
     }
 
-    const promise = new Promise<SymbolicCallOutcome<T>>((resolve) => {
-      let timer: NodeJS.Timeout | undefined;
-      if (params.timeoutMs && params.timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const entry = slot.pending.get(invokeId);
-          if (!entry) return;
-          slot.pending.delete(invokeId);
-          // Hard timeout: cooperative abort first; caller may terminate shadow worker on hang.
-          if (!slot.terminated) {
-            slot.worker.postMessage({ type: "abort", invokeId });
-          }
-          resolve({
+    // If the parent invocation is ALREADY fenced/aborted, refuse to spawn a child invocation!
+    if (params.parentInvokeId !== undefined) {
+      const parent = this.invocations.get(params.parentInvokeId);
+      if (!parent || parent.fenced || parent.settled) {
+        slot.fencedInvokes.add(invokeId);
+        return {
+          invokeId,
+          genId,
+          abort() {},
+          promise: Promise.resolve({
             ok: false,
             aborted: true,
-            error: `Invocation timed out after ${params.timeoutMs}ms`,
-          });
+            error: "Parent invocation is already aborted/fenced",
+          }),
+        };
+      }
+    }
+
+    let entry!: PendingInvocation;
+    const promise = new Promise<SymbolicCallOutcome<T>>((resolve) => {
+      entry = {
+        invokeId,
+        genId,
+        parentInvokeId: params.parentInvokeId,
+        children: new Set(),
+        fenced: false,
+        settled: false,
+        abortReason: "Step aborted",
+        hostAbort: new AbortController(),
+        resolve: resolve as (o: SymbolicCallOutcome<unknown>) => void,
+        abortGraceMs,
+      };
+
+      if (params.parentInvokeId !== undefined) {
+        const parent = this.invocations.get(params.parentInvokeId);
+        parent?.children.add(invokeId);
+      }
+
+      if (params.timeoutMs && params.timeoutMs > 0) {
+        entry.timeoutTimer = setTimeout(() => {
+          this.cancelInvocationTree(invokeId, `Invocation timed out after ${params.timeoutMs}ms`);
         }, params.timeoutMs);
       }
 
-      slot.pending.set(invokeId, {
-        resolve: resolve as (o: SymbolicCallOutcome<unknown>) => void,
-        timer,
-      });
+      slot.pending.set(invokeId, entry);
+      this.invocations.set(invokeId, entry);
 
       slot.worker.postMessage({
         type: "invoke",
@@ -241,13 +346,94 @@ export class WorkerThreadRuntime {
     return {
       invokeId,
       genId,
-      abort: () => {
-        if (!slot.terminated) {
-          slot.worker.postMessage({ type: "abort", invokeId });
-        }
+      abort: (reason = "Step aborted") => {
+        this.cancelInvocationTree(invokeId, reason);
       },
       promise,
     };
+  }
+
+  /**
+   * Unified cancellation path for BOTH explicit aborts and timeouts:
+   *  1. Immediately fences `invokeId` and every nested descendant invocation so no host effects
+   *     can execute during the cleanup grace window.
+   *  2. Fires every descendant's host `AbortSignal` synchronously (cancelling in-flight async
+   *     host operations such as `evolve.propose`).
+   *  3. Posts `{ type: "abort" }` to every Worker in the tree for cooperative cleanup.
+   *  4. Starts a grace timer (`abortGraceMs`, default 300ms) to force-settle uncooperative hangs.
+   */
+  cancelInvocationTree(invokeId: number, reason = "Step aborted"): void {
+    const entry = this.invocations.get(invokeId);
+    if (!entry || entry.settled) return;
+
+    const alreadyFenced = entry.fenced;
+    entry.fenced = true;
+    entry.abortReason = reason;
+    if (entry.timeoutTimer) {
+      clearTimeout(entry.timeoutTimer);
+      entry.timeoutTimer = undefined;
+    }
+
+    const slot = this.slots.get(entry.genId);
+    if (slot) {
+      slot.fencedInvokes.add(invokeId);
+    }
+
+    // Recurse immediately over all nested child invocations before awaiting anything.
+    for (const childId of [...entry.children]) {
+      this.cancelInvocationTree(childId, reason);
+    }
+
+    if (!entry.hostAbort.signal.aborted) {
+      entry.hostAbort.abort(new Error(reason));
+    }
+
+    if (!alreadyFenced) {
+      if (slot && !slot.terminated) {
+        slot.worker.postMessage({ type: "abort", invokeId });
+      }
+      if (!entry.settled && !entry.graceTimer) {
+        entry.graceTimer = setTimeout(() => {
+          if (!entry.settled) {
+            this.settleInvocation(entry, {
+              ok: false,
+              aborted: true,
+              error: entry.abortReason,
+            });
+          }
+        }, entry.abortGraceMs);
+      }
+    }
+  }
+
+  private settleInvocation(entry: PendingInvocation, outcome: SymbolicCallOutcome<unknown>): void {
+    if (entry.settled) return;
+    entry.settled = true;
+    if (entry.timeoutTimer) {
+      clearTimeout(entry.timeoutTimer);
+      entry.timeoutTimer = undefined;
+    }
+    if (entry.graceTimer) {
+      clearTimeout(entry.graceTimer);
+      entry.graceTimer = undefined;
+    }
+    const slot = this.slots.get(entry.genId);
+    slot?.pending.delete(entry.invokeId);
+    this.invocations.delete(entry.invokeId);
+    if (entry.parentInvokeId !== undefined) {
+      const parent = this.invocations.get(entry.parentInvokeId);
+      parent?.children.delete(entry.invokeId);
+    }
+    entry.resolve(outcome);
+  }
+
+  /** Cancel & fence all currently pending invocations running inside `genId`. */
+  cancelGenerationInvocations(genId: number, reason = "Generation cancelled"): void {
+    const slot = this.slots.get(genId);
+    if (!slot) return;
+    for (const invokeId of [...slot.pending.keys()]) {
+      this.cancelInvocationTree(invokeId, reason);
+    }
   }
 
   /** Hard-reclaim `genId`'s Worker Thread isolate (kills leaked timers, infinite loops, heap). */
@@ -270,10 +456,13 @@ export class WorkerThreadRuntime {
   }
 
   private failAllPending(slot: WorkerSlot, reason: string): void {
-    for (const [id, entry] of slot.pending.entries()) {
-      slot.pending.delete(id);
-      if (entry.timer) clearTimeout(entry.timer);
-      entry.resolve({ ok: false, error: reason, aborted: true });
+    for (const entry of [...slot.pending.values()]) {
+      entry.fenced = true;
+      slot.fencedInvokes.add(entry.invokeId);
+      if (!entry.hostAbort.signal.aborted) {
+        entry.hostAbort.abort(new Error(reason));
+      }
+      this.settleInvocation(entry, { ok: false, error: reason, aborted: true });
     }
   }
 }

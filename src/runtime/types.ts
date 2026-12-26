@@ -37,6 +37,8 @@ export type SymbolicCallOutcome<T = unknown> = SymbolicCallResult<T> | SymbolicC
 /** Host-provided durable/external capability call requested by a plugin Worker over MessagePort. */
 export interface HostCapCall {
   callId: number;
+  /** The Worker invocation ID originating this capability call (used for immediate tree fencing). */
+  invokeId: number;
   /** The module inside the worker claiming to invoke this capability. */
   moduleId: string;
   /** Operation name: "cell.get" | "cell.set" | "protocol.list" | "protocol.resolve" | "protocol.invoke" | "blueprint.get" | "note.read" | "note.write" | "evolve.propose" */

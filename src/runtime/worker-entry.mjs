@@ -5,19 +5,28 @@ if (!parentPort) {
   throw new Error("worker-entry.mjs must be launched inside a Node Worker Thread");
 }
 
-const { genId, isShadow, modules } = workerData;
+const { genId, isShadow, modules, requiredExports } = workerData;
 
 /** @type {Map<string, Record<string, Function>>} */
 const loadedModules = new Map();
 
-/** @type {Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>} */
+/** @type {Map<number, { invokeId: number; resolve: (v: unknown) => void; reject: (e: Error) => void }>} */
 const pendingCaps = new Map();
 let nextCapCallId = 1;
 
 /** @type {Map<number, AbortController>} */
 const activeAborts = new Map();
 
-function makeCapProxy(moduleId, sessionId, invokeIsShadow, signal) {
+function rejectPendingCapsForInvoke(invokeId, reason) {
+  for (const [callId, entry] of pendingCaps.entries()) {
+    if (entry.invokeId === invokeId) {
+      pendingCaps.delete(callId);
+      entry.reject(new Error(reason));
+    }
+  }
+}
+
+function makeCapProxy(moduleId, sessionId, invokeId, invokeIsShadow, signal) {
   return Object.freeze({
     genId,
     sessionId,
@@ -30,10 +39,10 @@ function makeCapProxy(moduleId, sessionId, invokeIsShadow, signal) {
       }
       const callId = nextCapCallId++;
       return new Promise((resolve, reject) => {
-        pendingCaps.set(callId, { resolve, reject });
+        pendingCaps.set(callId, { invokeId, resolve, reject });
         parentPort.postMessage({
           type: "cap_req",
-          req: { callId, moduleId, op, args },
+          req: { callId, invokeId, moduleId, op, args },
         });
       });
     },
@@ -55,6 +64,22 @@ async function boot() {
       }
       loadedModules.set(mod.id, ns);
     }
+
+    // Verify every symbolic contribution target resolves to an actual exported function at boot time.
+    for (const req of requiredExports ?? []) {
+      const ns = loadedModules.get(req.moduleId);
+      if (!ns) {
+        throw new Error(
+          `Contribution "${req.contribId}" (${req.protocolId}) references missing module "${req.moduleId}"`,
+        );
+      }
+      if (typeof ns[req.exportName] !== "function") {
+        throw new Error(
+          `Contribution "${req.contribId}" (${req.protocolId}) references missing export "${req.exportName}" on module "${req.moduleId}"`,
+        );
+      }
+    }
+
     parentPort.postMessage({ type: "ready", ok: true });
   } catch (err) {
     parentPort.postMessage({
@@ -80,7 +105,10 @@ parentPort.on("message", async (msg) => {
 
   if (msg.type === "abort") {
     const ctrl = activeAborts.get(msg.invokeId);
-    if (ctrl) ctrl.abort(new Error("Step aborted"));
+    if (ctrl && !ctrl.signal.aborted) {
+      ctrl.abort(new Error("Step aborted"));
+    }
+    rejectPendingCapsForInvoke(msg.invokeId, "Step aborted");
     return;
   }
 
@@ -96,7 +124,7 @@ parentPort.on("message", async (msg) => {
       if (typeof fn !== "function") {
         throw new Error(`Export "${exportName}" not found on module "${moduleId}" in generation ${genId}`);
       }
-      const cap = makeCapProxy(moduleId, sessionId, invokeIsShadow, ctrl.signal);
+      const cap = makeCapProxy(moduleId, sessionId, invokeId, invokeIsShadow, ctrl.signal);
       const value = await fn(payload, cap);
       parentPort.postMessage({ type: "result", invokeId, ok: true, value });
     } catch (err) {
@@ -109,6 +137,7 @@ parentPort.on("message", async (msg) => {
       });
     } finally {
       activeAborts.delete(invokeId);
+      rejectPendingCapsForInvoke(invokeId, "Invocation ended");
     }
   }
 });

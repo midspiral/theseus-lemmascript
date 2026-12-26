@@ -69,6 +69,7 @@ export async function runTurn(
           payload: { sessionId, ...(decision.toolArgs ?? {}) },
         });
       } catch (err) {
+        if (cap.isShadow) throw err;
         toolOut = {
           ok: false,
           error: err instanceof Error ? err.message : String(err),
