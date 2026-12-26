@@ -109,13 +109,13 @@ lemma canAuthorize_ensures(callerCaps: set<string>, requiredCap: string)
 {
 }
 
-function canStageGeneration(swap: SwapPhase, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool
+function canStageGeneration(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool
 {
-  (((swap.idle? && proposerAllowed) && wellFormed) && capsSafe)
+  ((((swap.idle? && (baseGenId == activeGenId)) && proposerAllowed) && wellFormed) && capsSafe)
 }
 
-lemma canStageGeneration_ensures(swap: SwapPhase, proposerAllowed: bool, wellFormed: bool, capsSafe: bool)
-  ensures (canStageGeneration(swap, proposerAllowed, wellFormed, capsSafe) == (((swap.idle? && proposerAllowed) && wellFormed) && capsSafe))
+lemma canStageGeneration_ensures(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool)
+  ensures (canStageGeneration(swap, baseGenId, activeGenId, proposerAllowed, wellFormed, capsSafe) == ((((swap.idle? && (baseGenId == activeGenId)) && proposerAllowed) && wellFormed) && capsSafe))
 {
 }
 

@@ -61,26 +61,27 @@ module keel {
     badTransition' = false,
   }
 
-  // 1. Stage a new candidate generation (with nondeterministic proposer caps, requested caps, wellFormedness)
+  // 1. Stage a new candidate generation (with nondeterministic baseGenId, proposer caps, requested caps, wellFormedness)
   action stageGeneration: bool = {
+    nondet baseGenId = gens.keys().oneOf()
     nondet proposerCaps = PROPOSER_PROFILES.oneOf()
     nondet requestedCaps = REQUESTED_PROFILES.oneOf()
     nondet wellFormed = Set(true, false).oneOf()
     nondet capsSafe = canProposeCaps_valid(proposerCaps, requestedCaps, PROPOSE_CAP, ROOT_CAP).oneOf()
     val proposerAllowed = PROPOSE_CAP.in(proposerCaps)
-    nondet allowed = canStageGeneration_valid(swap, proposerAllowed, wellFormed, capsSafe).oneOf()
+    nondet allowed = canStageGeneration_valid(swap, baseGenId, activeGenId, proposerAllowed, wellFormed, capsSafe).oneOf()
     val expectedCapsSafe =
       PROPOSE_CAP.in(proposerCaps) and
       not(ROOT_CAP.in(requestedCaps)) and
       requestedCaps.forall(c => c.in(proposerCaps))
     val trulySafe =
-      SwapPhase_is_idle(swap) and proposerAllowed and wellFormed and expectedCapsSafe
+      SwapPhase_is_idle(swap) and (baseGenId == activeGenId) and proposerAllowed and wellFormed and expectedCapsSafe
     all {
       nextGenId < MAX_GENS,
       allowed,
       val newGen: GenRecord = {
         genId: nextGenId,
-        parentId: activeGenId,
+        parentId: baseGenId,
         wellFormed: wellFormed,
         capsSafe: expectedCapsSafe,
         shadowPassed: false,
@@ -392,12 +393,14 @@ module keel {
       g.committed and not(g.reclaiming) and not(g.terminated) and g.wellFormed and g.capsSafe
     )
 
-  // I4. Shadow isolation: any active staged/shadow swap points to an existing, uncommitted, live, well-formed, caps-safe candidate.
+  // I4. Shadow isolation & base freshness: any active staged/shadow swap points to an existing,
+  //     uncommitted, live, well-formed, caps-safe candidate rooted on the current `activeGenId`.
   val SwapCandidateInv =
     not(SwapPhase_is_idle(swap)) implies (
       val cid = SwapPhase_candidateId(swap)
       cid.in(gens.keys()) and
       val cg = gens.get(cid)
+      (cg.parentId == activeGenId) and
       not(cg.committed) and not(cg.reclaiming) and not(cg.terminated) and cg.wellFormed and cg.capsSafe
     )
 

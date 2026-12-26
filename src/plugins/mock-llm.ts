@@ -15,6 +15,25 @@ import type { ChatMessage, LlmDecision, ProtocolIntrospection } from "../runtime
 
 const CONTEXT_THRESHOLD = 8;
 
+/**
+ * Respect explicit user retraction across subsequent turns: once the user asks to retract
+ * the compactor, do not autonomously reinstall it unless the user explicitly invokes
+ * `evolve:compactor` again later in the conversation.
+ */
+function wasCompactorRetracted(messages: ChatMessage[]): boolean {
+  let retracted = false;
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    const c = String(m.content).toLowerCase();
+    if (c === "evolve:retract-compactor" || c.includes("retract compactor")) {
+      retracted = true;
+    } else if (c === "evolve:compactor") {
+      retracted = false;
+    }
+  }
+  return retracted;
+}
+
 function buildCompactorPatch(maxMessages: number) {
   return {
     addModules: [
@@ -285,9 +304,9 @@ export async function decide(payload: {
     };
   }
 
-  // Autonomous observation: when live context grows past CONTEXT_THRESHOLD, inspect live
-  // protocols first and self-evolve a compaction mechanism if none is installed yet!
-  if (!isShadow && messages.length >= CONTEXT_THRESHOLD) {
+  // Autonomous observation: when live context grows past CONTEXT_THRESHOLD (and the user
+  // hasn't explicitly retracted the compactor), inspect live protocols and self-evolve one!
+  if (!isShadow && messages.length >= CONTEXT_THRESHOLD && !wasCompactorRetracted(messages)) {
     return {
       kind: "tool_call",
       toolName: "inspect_protocols",

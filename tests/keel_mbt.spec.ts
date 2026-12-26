@@ -109,10 +109,12 @@ function createVesselDriver(useWorkers: boolean) {
           return;
         }
         case "stageGeneration": {
+          const baseGenId = Number(picks.baseGenId);
           const proposerCaps = picks.proposerCaps as Set<string>;
           const requestedCaps = picks.requestedCaps as Set<string>;
           const wellFormed = Boolean(picks.wellFormed);
           const candId = vessel.stageGeneration({
+            baseGenId,
             proposerCaps,
             requestedCapsUnion: requestedCaps,
             wellFormedOverride: wellFormed,

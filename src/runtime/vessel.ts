@@ -58,7 +58,13 @@ export interface ShadowCheckSpec {
 export interface EvolutionOutcome {
   ok: boolean;
   genId?: number;
-  stage: "rejected_caps" | "rejected_wellformed" | "boot_failed" | "shadow_failed" | "committed";
+  stage:
+    | "rejected_stale"
+    | "rejected_caps"
+    | "rejected_wellformed"
+    | "boot_failed"
+    | "shadow_failed"
+    | "committed";
   reason?: string;
   shadowReport?: Record<string, unknown>;
 }
@@ -69,10 +75,12 @@ export interface VesselOptions {
   initialNotes?: Record<string, string>;
   /** When true, workers are spawned for generations (disable for pure kernel MBT without workers). */
   useWorkers?: boolean;
-  /** Optional shadow test runner invoked during `proposeAndEvolve`. */
+  /** Optional host shadow test runner ALWAYS invoked during `proposeAndEvolve` (cannot be bypassed by agent `shadowCheck`). */
   shadowRunner?: (vessel: Vessel, candidateGenId: number) => Promise<{ ok: boolean; error?: string }>;
   /** Default shadow invocation timeout in ms (catches infinite loops in self-authored plugins). */
   shadowTimeoutMs?: number;
+  /** Worker Thread startup/boot timeout in ms (kept independent from `shadowTimeoutMs`). */
+  bootTimeoutMs?: number;
 }
 
 interface QueuedSessionTurn {
@@ -123,6 +131,7 @@ export class Vessel {
   private readonly useWorkers: boolean;
   private readonly shadowRunner?: VesselOptions["shadowRunner"];
   private readonly shadowTimeoutMs: number;
+  private readonly bootTimeoutMs: number;
 
   constructor(bootstrapBlueprint: GenerationBlueprint, options: VesselOptions = {}) {
     this.log = new DurableVoyageLog(options.logPath);
@@ -130,6 +139,7 @@ export class Vessel {
     this.useWorkers = options.useWorkers ?? true;
     this.shadowRunner = options.shadowRunner;
     this.shadowTimeoutMs = options.shadowTimeoutMs ?? 1500;
+    this.bootTimeoutMs = options.bootTimeoutMs ?? 5000;
     this.workers = new WorkerThreadRuntime((genId, isShadow, req) =>
       this.handleCapCall(genId, isShadow, req),
     );
@@ -157,7 +167,10 @@ export class Vessel {
   async boot(): Promise<void> {
     if (!this.useWorkers) return;
     const bp0 = this.blueprints.get(0)!;
-    const res = await this.workers.spawnGeneration(0, bp0, { isShadow: false });
+    const res = await this.workers.spawnGeneration(0, bp0, {
+      isShadow: false,
+      bootTimeoutMs: this.bootTimeoutMs,
+    });
     if (!res.ok) {
       throw new Error(`Failed to boot generation 0: ${res.error}`);
     }
@@ -241,11 +254,13 @@ export class Vessel {
    */
   stageGeneration(params: {
     proposerCaps: Set<string>;
+    baseGenId?: number;
     requestedCapsUnion?: Set<string>;
     blueprint?: GenerationBlueprint;
     wellFormedOverride?: boolean;
     allowRootProposer?: boolean;
   }): number {
+    const baseGenId = params.baseGenId ?? this.activeGenId;
     const proposerAllowed = params.proposerCaps.has(PROPOSE_CAP);
     let wellFormed: boolean;
     let capsSafe: boolean;
@@ -268,16 +283,25 @@ export class Vessel {
       capsSafe = canProposeCaps(params.proposerCaps, reqCaps, PROPOSE_CAP, ROOT_CAP);
     }
 
-    if (!canStageGeneration(this.swap, proposerAllowed, wellFormed, capsSafe)) {
+    if (
+      !canStageGeneration(
+        this.swap,
+        baseGenId,
+        this.activeGenId,
+        proposerAllowed,
+        wellFormed,
+        capsSafe,
+      )
+    ) {
       throw new KeelBoundaryError(
-        `stageGeneration rejected: swap=${this.swap.tag}, proposerAllowed=${proposerAllowed}, wellFormed=${wellFormed}, capsSafe=${capsSafe}`,
+        `stageGeneration rejected: swap=${this.swap.tag}, baseGenId=${baseGenId}, activeGenId=${this.activeGenId}, proposerAllowed=${proposerAllowed}, wellFormed=${wellFormed}, capsSafe=${capsSafe}`,
       );
     }
 
     const genId = this.nextGenId++;
     const rec: GenRecord = {
       genId,
-      parentId: this.activeGenId,
+      parentId: baseGenId,
       wellFormed,
       capsSafe,
       shadowPassed: false,
@@ -726,9 +750,19 @@ export class Vessel {
   async proposeAndEvolve(params: {
     proposerCaps: Set<string>;
     blueprint: GenerationBlueprint;
+    baseGenId?: number;
     shadowTest?: (vessel: Vessel, candidateGenId: number) => Promise<{ ok: boolean; error?: string }>;
     shadowCheck?: ShadowCheckSpec;
   }): Promise<EvolutionOutcome> {
+    const baseGenId = params.baseGenId ?? this.activeGenId;
+    if (baseGenId !== this.activeGenId) {
+      return {
+        ok: false,
+        stage: "rejected_stale",
+        reason: `Stale proposal: proposed from gen ${baseGenId}, but active generation is ${this.activeGenId}`,
+      };
+    }
+
     const mods = toModuleSpecs(params.blueprint);
     const capsSafe = generationCapsSafe(params.proposerCaps, mods, PROPOSE_CAP, ROOT_CAP);
     if (!capsSafe) {
@@ -755,6 +789,7 @@ export class Vessel {
     try {
       candId = this.stageGeneration({
         proposerCaps: params.proposerCaps,
+        baseGenId,
         blueprint: params.blueprint,
       });
     } catch (err) {
@@ -782,7 +817,7 @@ export class Vessel {
       if (this.useWorkers) {
         const boot = await this.workers.spawnGeneration(candId, params.blueprint, {
           isShadow: true,
-          bootTimeoutMs: this.shadowTimeoutMs,
+          bootTimeoutMs: this.bootTimeoutMs,
         });
         if (!boot.ok) {
           await cleanupCandidate();
@@ -790,7 +825,38 @@ export class Vessel {
         }
       }
 
+      // Host shadowRunner ALWAYS runs (cannot be disabled by agent-supplied shadowCheck).
+      // Each verifier runs against a fresh isolated clone of live session cells.
+      if (this.shadowRunner) {
+        this.shadowCells.set(candId, this.log.cloneCellsForShadow());
+        const hostRes = await this.shadowRunner(this, candId);
+        if (!hostRes.ok) {
+          await cleanupCandidate();
+          return {
+            ok: false,
+            genId: candId,
+            stage: "shadow_failed",
+            reason: hostRes.error ?? "Host shadow verification failed",
+          };
+        }
+      }
+
+      if (params.shadowTest) {
+        this.shadowCells.set(candId, this.log.cloneCellsForShadow());
+        const callerRes = await params.shadowTest(this, candId);
+        if (!callerRes.ok) {
+          await cleanupCandidate();
+          return {
+            ok: false,
+            genId: candId,
+            stage: "shadow_failed",
+            reason: callerRes.error ?? "Shadow test failed",
+          };
+        }
+      }
+
       if (params.shadowCheck) {
+        this.shadowCells.set(candId, this.log.cloneCellsForShadow());
         const checkRes = await this.runShadowCheck(candId, params.shadowCheck);
         if (!checkRes.ok) {
           await cleanupCandidate();
@@ -802,20 +868,6 @@ export class Vessel {
           };
         }
         shadowReport = checkRes.report;
-      }
-
-      const runner = params.shadowTest ?? (!params.shadowCheck ? this.shadowRunner : undefined);
-      if (runner) {
-        const shadowRes = await runner(this, candId);
-        if (!shadowRes.ok) {
-          await cleanupCandidate();
-          return {
-            ok: false,
-            genId: candId,
-            stage: "shadow_failed",
-            reason: shadowRes.error ?? "Shadow verification failed",
-          };
-        }
       }
 
       this.markShadowPassed(candId);
@@ -960,8 +1012,11 @@ export class Vessel {
           }
           const blueprint = req.args.blueprint as GenerationBlueprint;
           const shadowCheck = req.args.shadowCheck as ShadowCheckSpec | undefined;
+          // Bind proposal to the authenticated proposing Worker's `genId` so stale proposals
+          // after a rollback or concurrent upgrade are rejected by verified `canStageGeneration`.
           const outcome = await this.proposeAndEvolve({
             proposerCaps: callerCaps,
+            baseGenId: genId,
             blueprint,
             shadowCheck,
           });

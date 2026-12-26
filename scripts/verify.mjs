@@ -63,6 +63,7 @@ const stages = {
     run("quint", ["typecheck", "specs/keel_bug_escalation.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_async_reclaim.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_session_race.qnt"]);
+    run("quint", ["typecheck", "specs/keel_bug_stale_proposal.qnt"]);
     run("quint", [
       "run",
       "specs/keel.qnt",
@@ -113,6 +114,16 @@ const stages = {
       "--max-steps=15",
       "--verbosity=0",
     ]);
+    runExpectFail("stale-proposal-sim", "quint", [
+      "run",
+      "specs/keel_bug_stale_proposal.qnt",
+      "--backend=typescript",
+      "--main=keel_bug_stale_proposal",
+      "--invariant=SwapCandidateInv",
+      "--max-samples=200",
+      "--max-steps=15",
+      "--verbosity=0",
+    ]);
   },
 
   tlc() {
@@ -147,6 +158,14 @@ const stages = {
       "specs/keel_bug_session_race.qnt",
       "--main=keel_bug_session_race",
       "--invariant=SessionExclusionInv",
+      "--verifier=tlc",
+    ]);
+    runExpectFail("stale-proposal-tlc", "node", [
+      LQ,
+      "verify",
+      "specs/keel_bug_stale_proposal.qnt",
+      "--main=keel_bug_stale_proposal",
+      "--invariant=SwapCandidateInv",
       "--verifier=tlc",
     ]);
   },

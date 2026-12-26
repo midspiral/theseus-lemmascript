@@ -90,15 +90,15 @@ module keel_contracts {
   pure def canAuthorize_valid(callerCaps: Set[str], requiredCap: str): Set[bool] =
     Set(true, false).filter(_r => canAuthorize_ensures(callerCaps, requiredCap, _r))
 
-  pure def canStageGeneration(swap: SwapPhase, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool =
-    (((SwapPhase_is_idle(swap) and proposerAllowed) and wellFormed) and capsSafe)
+  pure def canStageGeneration(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool =
+    ((((SwapPhase_is_idle(swap) and (baseGenId == activeGenId)) and proposerAllowed) and wellFormed) and capsSafe)
 
-  pure def canStageGeneration_ensures(swap: SwapPhase, proposerAllowed: bool, wellFormed: bool, capsSafe: bool, res: bool): bool =
-    ((res == (((SwapPhase_is_idle(swap) and proposerAllowed) and wellFormed) and capsSafe)))
+  pure def canStageGeneration_ensures(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool, res: bool): bool =
+    ((res == ((((SwapPhase_is_idle(swap) and (baseGenId == activeGenId)) and proposerAllowed) and wellFormed) and capsSafe)))
 
   // Nondeterministic oracle: ALL return values permitted by canStageGeneration's LemmaScript contract
-  pure def canStageGeneration_valid(swap: SwapPhase, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): Set[bool] =
-    Set(true, false).filter(_r => canStageGeneration_ensures(swap, proposerAllowed, wellFormed, capsSafe, _r))
+  pure def canStageGeneration_valid(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): Set[bool] =
+    Set(true, false).filter(_r => canStageGeneration_ensures(swap, baseGenId, activeGenId, proposerAllowed, wellFormed, capsSafe, _r))
 
   pure def canBeginShadow(swap: SwapPhase, candidateId: int): bool =
     (SwapPhase_is_staged(swap) and (SwapPhase_candidateId(swap) == candidateId))

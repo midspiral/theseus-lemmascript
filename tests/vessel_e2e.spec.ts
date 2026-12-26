@@ -376,6 +376,22 @@ test("5. Genuinely agent-driven self-evolution: observe context growth, shadow-t
     assert.equal(postRetract.ok, true);
     assert.equal(postRetract.value.genId, 3);
     assert.deepEqual(postRetract.value.hookTrace, []);
+    assert.equal(
+      vessel.getActiveGenId(),
+      3,
+      "Retraction must persist — agent must not silently reinstall compactor as Gen 4",
+    );
+    assert.equal(
+      vessel.introspectProtocols().some(p => p.id === "proto:compactor-strategy"),
+      false,
+    );
+
+    // One more ordinary turn confirms retraction stays durable without re-triggering auto-install
+    const followUp = await runAgentTurn("another ordinary turn after retraction");
+    assert.equal(followUp.ok, true);
+    assert.equal(followUp.value.genId, 3);
+    assert.equal(vessel.getActiveGenId(), 3);
+    assert.deepEqual(followUp.value.hookTrace, []);
   } finally {
     await vessel.shutdown();
   }
@@ -432,6 +448,130 @@ test("6. Ordinary agent loop `evolve:compactor` and `api-llm` OpenAI tool-callin
       choices: [{ message: { content: "All set." } }],
     });
     assert.deepEqual(parsedReply, { kind: "reply", text: "All set." });
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("7. Stale proposal from a rolled-back generation is rejected and cannot resurrect rolled-back state", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const vessel = new Vessel(bp0, { shadowTimeoutMs: 2000 });
+  await vessel.boot();
+
+  try {
+    // Install a tagger + controllable hold hook on Gen 1 so we deterministically pause
+    // a G1 turn BEFORE it calls `propose_evolution`, roll back to G0, then resume G1!
+    const bp1 = buildTaggerEvolution(bp0, "rollback-me");
+    bp1.modules.push({
+      id: "stale-hold-hook",
+      version: 1,
+      caps: [],
+      source: `
+        const paused = Promise.withResolvers();
+        const resumed = Promise.withResolvers();
+        export function waitPaused() { return paused.promise; }
+        export function resume() { resumed.resolve(); return true; }
+        export async function onTurn(ctxState, cap) {
+          if (!cap.isShadow) {
+            paused.resolve(true);
+            await resumed.promise;
+          }
+          return ctxState;
+        }
+      `,
+    });
+    bp1.contributions.push({
+      id: "stale-hold",
+      protocolId: "proto:turn-hook",
+      owner: "stale-hold-hook",
+      priority: 90,
+      target: { moduleId: "stale-hold-hook", version: 1, exportName: "onTurn" },
+    });
+
+    const evo1 = await vessel.proposeAndEvolve({
+      proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+      blueprint: bp1,
+    });
+    assert.equal(evo1.ok, true);
+    assert.equal(vessel.getActiveGenId(), 1);
+
+    // Start `evolve:compactor` pinned to G1; wait until it pauses inside G1 before calling `propose_evolution`
+    const staleTurn = vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "evolve:compactor" },
+    );
+    assert.equal(staleTurn.step.genId, 1);
+    await vessel.invokeInGeneration(
+      1,
+      1,
+      { moduleId: "stale-hold-hook", exportName: "waitPaused" },
+      {},
+      5000,
+    );
+
+    // Roll back from G1 -> G0 while G1's turn is still in flight!
+    vessel.rollbackGeneration();
+    assert.equal(vessel.getActiveGenId(), 0);
+
+    // Resume G1's pinned turn: it reads G1's blueprint (with tagger) and proposes G2 -> MUST be rejected as stale!
+    await vessel.invokeInGeneration(
+      1,
+      1,
+      { moduleId: "stale-hold-hook", exportName: "resume" },
+      {},
+      5000,
+    );
+    const staleRes = await staleTurn.promise;
+    assert.equal(staleRes.ok, true);
+    assert.equal(staleRes.value.lastToolResult?.output?.ok, false);
+    assert.equal(staleRes.value.lastToolResult?.output?.stage, "rejected_stale");
+    assert.equal(vessel.getActiveGenId(), 0, "Stale proposal from G1 must NOT resurrect tagger over G0");
+    assert.equal(
+      vessel.introspectProtocols().some(p => p.id === "proto:compactor-strategy"),
+      false,
+    );
+
+    // Next turn on G0 confirms rolled-back tagger is truly gone
+    const afterCheck = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "verify clean G0" },
+    ).promise;
+    assert.equal(afterCheck.ok, true);
+    assert.equal(afterCheck.value.genId, 0);
+    assert.deepEqual(afterCheck.value.hookTrace, []);
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("8. Agent-supplied shadowCheck supplements (never disables) host shadowRunner", async () => {
+  const bp0 = createBootstrapBlueprint();
+  let hostRunnerCalls = 0;
+  const vessel = new Vessel(bp0, {
+    shadowTimeoutMs: 2000,
+    shadowRunner: async () => {
+      hostRunnerCalls += 1;
+      return { ok: false, error: "host policy rejected candidate" };
+    },
+  });
+  await vessel.boot();
+
+  try {
+    // `evolve:compactor` supplies an agent `shadowCheck`, which must NOT bypass the host's `shadowRunner`!
+    const res = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "evolve:compactor" },
+    ).promise;
+    assert.equal(res.ok, true);
+    assert.equal(hostRunnerCalls, 1, "Host shadowRunner must be invoked even when agent supplies shadowCheck");
+    assert.equal(res.value.lastToolResult?.output?.ok, false);
+    assert.equal(res.value.lastToolResult?.output?.stage, "shadow_failed");
+    assert.match(res.value.lastToolResult?.output?.reason ?? "", /host policy rejected candidate/);
+    assert.equal(vessel.getActiveGenId(), 0);
+    assert.equal(vessel.workers.isAlive(1), false);
   } finally {
     await vessel.shutdown();
   }

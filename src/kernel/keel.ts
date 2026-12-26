@@ -115,16 +115,28 @@ export function canAuthorize(callerCaps: Set<string>, requiredCap: string): bool
   return requiredCap === "" || callerCaps.has(requiredCap);
 }
 
-/** Admission guard for staging a new candidate generation. */
+/**
+ * Admission guard for staging a new candidate generation.
+ * Rejects stale proposals (`baseGenId !== activeGenId`) so an in-flight turn pinned
+ * to an older generation (e.g. before a rollback) cannot resurrect rolled-back state.
+ */
 export function canStageGeneration(
   swap: SwapPhase,
+  baseGenId: number,
+  activeGenId: number,
   proposerAllowed: boolean,
   wellFormed: boolean,
   capsSafe: boolean,
 ): boolean {
   //@ verify
-  //@ ensures \result === (swap.tag === "idle" && proposerAllowed && wellFormed && capsSafe)
-  return swap.tag === "idle" && proposerAllowed && wellFormed && capsSafe;
+  //@ ensures \result === (swap.tag === "idle" && baseGenId === activeGenId && proposerAllowed && wellFormed && capsSafe)
+  return (
+    swap.tag === "idle" &&
+    baseGenId === activeGenId &&
+    proposerAllowed &&
+    wellFormed &&
+    capsSafe
+  );
 }
 
 /** Guard for starting shadow replay / verification on the staged candidate. */
