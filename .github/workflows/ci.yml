@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  LEMMASCRIPT_REF: main
+  LEMMASCRIPT_QUINT_REF: main
+  QUINT_VERSION: 0.32.0
+
+jobs:
+  # Job 1: Unbounded LemmaScript + Dafny verification via Midspiral's reusable workflow.
+  # Checks LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts),
+  # verifies all 79 Dafny VCs, and enforces additions-only freshness of proofs/*.dfy{.gen}.
+  lemmascript:
+    uses: midspiral/LemmaScript/.github/workflows/verify.yml@main
+    with:
+      backend: dafny
+      node-version: '24'
+      ls-ref: main
+      typecheck: false
+
+  # Job 2: Typecheck, Quint contract emission & freshness, exhaustive TLC + negative controls,
+  # contract mutation adequacy, live MBT (control plane + real Node Worker Threads), e2e, and demo.
+  quint-tlc-mbt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout theseus-lemmascript
+        uses: actions/checkout@v6
+        with:
+          path: theseus-lemmascript
+
+      - name: Checkout LemmaScript
+        uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: ${{ env.LEMMASCRIPT_REF }}
+          path: LemmaScript
+
+      - name: Checkout lemmascript-quint
+        uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: ${{ env.LEMMASCRIPT_QUINT_REF }}
+          path: lemmascript-quint
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Setup Java (for Apalache / TLC)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build LemmaScript
+        working-directory: LemmaScript
+        run: npm ci && npm run build
+
+      - name: Build lemmascript-quint
+        working-directory: lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Install Quint CLI
+        run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Typecheck
+        working-directory: theseus-lemmascript
+        run: npm run typecheck
+
+      - name: Emit and verify Quint contracts, simulations, and negative controls
+        working-directory: theseus-lemmascript
+        run: |
+          npm run verify:quint
+          git diff --exit-code -- src/kernel/keel.contracts.qnt
+
+      - name: Exhaustive TLC model checking + negative controls
+        working-directory: theseus-lemmascript
+        run: npm run verify:tlc
+
+      - name: Contract mutation adequacy check
+        working-directory: theseus-lemmascript
+        run: npm run verify:mutate
+
+      - name: Live Quint MBT (control plane + real Node Worker Threads)
+        working-directory: theseus-lemmascript
+        run: npm run test:mbt
+
+      - name: End-to-end Worker-Thread harness tests
+        working-directory: theseus-lemmascript
+        run: npm run test:e2e
+
+      - name: Self-evolution demo smoke test
+        working-directory: theseus-lemmascript
+        run: npm run demo

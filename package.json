@@ -2,6 +2,7 @@
   "name": "theseus-lemmascript",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Ship-of-Theseus self-modifying, hot-swappable, open-protocol agent harness verified with LemmaScript and lemmascript-quint",
   "scripts": {
