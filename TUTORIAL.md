@@ -241,7 +241,7 @@ See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertise
 ┌───────────────────────────────▼─────────────────────────────────────────┐
 │ Layer 1: LemmaScript-Verified Kernel (`src/kernel/*.ts` -> Dafny)       │
 │   keel.ts (57 VCs)      — swap/origin/effects/subtree-fence/RCU/session │
-│   protocols.ts (51 VCs) — cap attenuation, unique keys, retraction, perm│
+│   protocols.ts (60 VCs) — cap attenuation, unique keys, retraction, perm│
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ `lemmascript-quint check` (zero duplication)
 ┌───────────────────────────────▼─────────────────────────────────────────┐
@@ -253,7 +253,7 @@ See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertise
 
 #### Why the Kernel Splits Into Two Pure TypeScript Files
 
-1. **[`src/kernel/protocols.ts`](src/kernel/protocols.ts)** holds the **unbounded open-protocol algebra** proved in Dafny (`proofs/src/kernel/protocols.dfy`, **51 VCs**):
+1. **[`src/kernel/protocols.ts`](src/kernel/protocols.ts)** holds the **unbounded open-protocol algebra** proved in Dafny (`proofs/src/kernel/protocols.dfy`, **60 VCs**):
    - Uses LemmaScript's Dafny-only `perm(a, b)` (multiset equality) to prove that `resolvePriorityChain` returns an exact descending-priority permutation of all matching contributions, plus companion Dafny laws:
      - `Lemma_RetractExactAfterAdd`: adding a contribution owned by `owner` and calling `retractOwnerContributions(..., owner)` yields the exact original sequence (zero hand-written undo closures).
      - `Lemma_PermPreservesProtocolCount`: protocol contribution counts are invariant under arbitrary reorderings (`Perm(a, b)`).
@@ -262,6 +262,22 @@ See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertise
 
 2. **[`src/kernel/keel.ts`](src/kernel/keel.ts)** holds the **generational swap, origin-authorized commit, invocation-tree effect authorization, rollback, split-phase RCU reclamation, and same-session exclusion guards** proved in Dafny (`proofs/src/kernel/keel.dfy`, **57 VCs** including 4 unbounded algebraic theorems) **AND** strictly lowered by `lemmascript-quint` into [`src/kernel/keel.contracts.qnt`](src/kernel/keel.contracts.qnt):
    - Avoids `null`/`undefined` (uses discriminated union `SwapPhase = Idle | Staged(candidateId, originInvokeId) | Shadow(candidateId, originInvokeId)`, closed `ancestors: Set<number>` on `InvocationRecord`, and `-1` sentinels), so `lemmascript-quint` emits every type, structural list fold (`countPinnedSteps`, `countSessionSteps`, `countRunningStep`, `countAuthorizedLiveInvocation`, `fenceInvocationSubtree`, `fenceStepInvocations`, `fenceGenerationInvocations`, `markStepAborting`), `*_ensures` predicate, and nondeterministic `*_valid` oracle with zero omitted functions.
+
+#### Code Map & Three Execution Traces
+
+Best reading order for navigating the codebase directly:
+
+| Directory | Key files & symbols |
+|---|---|
+| `src/kernel/` | [`keel.ts`](src/kernel/keel.ts) (`GenRecord`, `SwapPhase`, `InvocationRecord`, `childEffectMode`, `fenceInvocationSubtree`, `canApplyLiveEffect`, `canStageGeneration`, `canCommitGeneration`, `nextRollbackAnchor`, `canStartStep`, `canBeginTerminateGeneration`) and [`protocols.ts`](src/kernel/protocols.ts) (`attenuateCaps`, `generationCapsSafe`, `hasModule`/`hasProtocol`/`hasModuleVersion`, `retractOwnerContributions`, `generationWellFormed`, `resolvePriorityChain`) |
+| `src/runtime/` | [`log.ts`](src/runtime/log.ts) (`DurableVoyageLog`, `cloneCellsForShadow`), [`worker-entry.mjs`](src/runtime/worker-entry.mjs) (`makeCapProxy`, boot export check, `CAP_CANCELLED_TAG`), [`worker-driver.ts`](src/runtime/worker-driver.ts) (`WorkerThreadRuntime`, `spawnGeneration`, `cancelInvocationTree`, `settleInvocation`), and [`vessel.ts`](src/runtime/vessel.ts) (`Vessel`, `launchPinnedStep`, `proposeAndEvolve`, `handleCapCall`) |
+| `src/plugins/` | [`blueprints.ts`](src/plugins/blueprints.ts) (`createBootstrapBlueprint`), [`core-agent.ts`](src/plugins/core-agent.ts) (`runTurn`, `normalizeToolOutput`), [`self-mod.ts`](src/plugins/self-mod.ts) (`applyBlueprintPatch`, `proposeEvolution`), [`mock-llm.ts`](src/plugins/mock-llm.ts), [`api-llm.ts`](src/plugins/api-llm.ts), [`basic-tools.ts`](src/plugins/basic-tools.ts) |
+| `specs/` & `proofs/` | [`proofs/src/kernel/keel.dfy`](proofs/src/kernel/keel.dfy), [`proofs/src/kernel/protocols.dfy`](proofs/src/kernel/protocols.dfy), [`src/kernel/keel.contracts.qnt`](src/kernel/keel.contracts.qnt), [`specs/keel.qnt`](specs/keel.qnt), [`specs/effects.qnt`](specs/effects.qnt), and the 8 `specs/*_bug_*.qnt` negative controls |
+| `tests/` & `demo/` | [`tests/keel_mbt.spec.ts`](tests/keel_mbt.spec.ts), [`tests/vessel_e2e.spec.ts`](tests/vessel_e2e.spec.ts), [`tests/theseus-c87fd6d.test.mjs`](tests/theseus-c87fd6d.test.mjs), [`demo/run-demo.ts`](demo/run-demo.ts), [`demo/chat.ts`](demo/chat.ts) |
+
+1. **Trace 1 — Ordinary turn:** `Vessel.launchPinnedStep` queues FIFO per session (`drainSessionQueue`), pins the active generation via `startStep` (`canStartStep`), and dispatches `core-agent.runTurn` over `WorkerThreadRuntime.invoke` into `worker-entry.mjs`. Inside the Worker, `runTurn` calls `cap.call("cell.get")`, resolves `proto:turn-hook`, loops over `proto:llm` and `proto:tool` via `cap.call("protocol.invoke")` (which registers child `InvocationRecord`s), and persists the updated transcript via `cap.call("cell.set")`. Every host call crosses `Vessel.handleCapCall`, which checks fencing, `canAuthorize`, and `canApplyLiveEffect` before touching `DurableVoyageLog`.
+2. **Trace 2 — Live self-evolution:** During a live turn, `self-mod.proposeEvolution` reads the current blueprint (`blueprint.get`), applies `applyBlueprintPatch`, and calls `cap.call("evolve.propose")`. `Vessel.handleCapCall` pins the authenticated `baseGenId`, `originInvokeId`, and `abortSignal` into `proposeAndEvolve`, which validates `generationCapsSafe` and `generationWellFormed`, stages and boots a shadow Worker (`spawnGeneration` verifies all contribution exports), runs host `shadowRunner` plus optional `shadowTest`/`shadowCheck` on fresh `cloneCellsForShadow()` copies, re-checks `canCommitGeneration` at commit time, flips `activeGenId` + marks the Worker live, and reclaims drained non-anchor generations via split-phase `beginTerminateGeneration` → `worker.terminate()` → `completeTerminateGeneration`.
+3. **Trace 3 — Abort or `Promise.race` fencing:** On `abortStep`, timeout, or early `Promise.race` return (`settleInvocation`), `WorkerThreadRuntime.cancelInvocationTree` synchronously fences the entire invocation subtree via verified `fenceInvocationSubtree`, aborts every descendant's host `AbortSignal` (unwinding any in-flight `evolve.propose` or `shadowRunner`), posts `{ type: "abort" }` to the Worker, and starts the 300ms forced-settlement grace timer. Any late `cap.call("cell.set")` or late commit from a retained handle or detached child is rejected deterministically by `canApplyLiveEffect` and `canCommitGeneration`.
 
 ---
 
