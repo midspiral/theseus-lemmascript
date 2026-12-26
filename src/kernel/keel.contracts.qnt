@@ -4,15 +4,18 @@ module keel_contracts {
 
   type SwapPhase =
     | Idle
-    | Staged({ candidateId: int })
-    | Shadow({ candidateId: int })
+    | Staged({ candidateId: int, originInvokeId: int })
+    | Shadow({ candidateId: int, originInvokeId: int })
 
   pure def SwapPhase_is_idle(x: SwapPhase): bool = match x { | Idle => true | _ => false }
   pure def SwapPhase_is_staged(x: SwapPhase): bool = match x { | Staged(_) => true | _ => false }
   pure def SwapPhase_is_shadow(x: SwapPhase): bool = match x { | Shadow(_) => true | _ => false }
   pure def SwapPhase_candidateId(x: SwapPhase): int = match x { | Staged(v) => v.candidateId | Shadow(v) => v.candidateId | _ => 0 }
+  pure def SwapPhase_originInvokeId(x: SwapPhase): int = match x { | Staged(v) => v.originInvokeId | Shadow(v) => v.originInvokeId | _ => 0 }
 
   type StepStatus = str
+
+  type EffectMode = str
 
   type InFlightStep = {
     stepId: int,
@@ -30,6 +33,17 @@ module keel_contracts {
     committed: bool,
     reclaiming: bool,
     terminated: bool,
+  }
+
+  type InvocationRecord = {
+    invokeId: int,
+    parentId: int,
+    stepId: int,
+    genId: int,
+    mode: EffectMode,
+    ancestors: Set[int],
+    active: bool,
+    fenced: bool,
   }
 
   pure def countPinnedSteps(steps: List[InFlightStep], genId: int): int =
@@ -56,6 +70,21 @@ module keel_contracts {
   pure def countSessionSteps_valid(steps: List[InFlightStep], sessionId: int): Set[int] =
     0.to(steps.length()).filter(_r => countSessionSteps_ensures(steps, sessionId, _r))
 
+  pure def countRunningStep(steps: List[InFlightStep], stepId: int): int =
+    steps.foldl(0, (_acc, _el) => {
+      val hit = ((_el.stepId == stepId) and (_el.status == "running"))
+      _acc + ((if (hit) 1 else 0))
+    })
+
+  pure def countRunningStep_ensures(steps: List[InFlightStep], stepId: int, res: int): bool =
+    ((res >= 0)) and
+    ((res <= steps.length())) and
+    (((res == 0) iff steps.indices().forall(i => ((steps[i].stepId != stepId) or (steps[i].status != "running")))))
+
+  // Nondeterministic oracle: ALL return values permitted by countRunningStep's LemmaScript contract
+  pure def countRunningStep_valid(steps: List[InFlightStep], stepId: int): Set[int] =
+    0.to(steps.length()).filter(_r => countRunningStep_ensures(steps, stepId, _r))
+
   pure def markStepAborting(steps: List[InFlightStep], stepId: int): List[InFlightStep] =
     steps.foldl([], (_acc, h) => _acc.append((if ((h.stepId == stepId)) { ...h, status: "aborting" } else h)))
 
@@ -69,6 +98,75 @@ module keel_contracts {
     (res.indices().forall(i => (res[i].stepId != stepId))) and
     (res.indices().forall(i => steps.indices().exists(_idx => (steps[_idx] == res[i])))) and
     (steps.indices().forall(i => ((((steps[i].stepId != stepId))) implies (res.indices().exists(_idx => (res[_idx] == steps[i]))))))
+
+  pure def childEffectMode(parentMode: EffectMode, genCommitted: bool): EffectMode =
+    (if (((parentMode == "shadow") or not(genCommitted))) "shadow" else "live")
+
+  pure def childEffectMode_ensures(parentMode: EffectMode, genCommitted: bool, res: EffectMode): bool =
+    ((res == (if (((parentMode == "shadow") or not(genCommitted))) "shadow" else "live"))) and
+    (((parentMode == "shadow") implies (res == "shadow"))) and
+    ((not(genCommitted) implies (res == "shadow")))
+
+  pure def canSpawnChildInvocation(parent: InvocationRecord, gen: GenRecord, steps: List[InFlightStep]): bool =
+    (((((parent.active and not(parent.fenced)) and (parent.genId == gen.genId)) and not(gen.reclaiming)) and not(gen.terminated)) and ((parent.stepId < 0) or (countRunningStep(steps, parent.stepId) > 0)))
+
+  pure def canSpawnChildInvocation_ensures(parent: InvocationRecord, gen: GenRecord, steps: List[InFlightStep], res: bool): bool =
+    ((res == (((((parent.active and not(parent.fenced)) and (parent.genId == gen.genId)) and not(gen.reclaiming)) and not(gen.terminated)) and ((parent.stepId < 0) or (countRunningStep(steps, parent.stepId) > 0)))))
+
+  // Nondeterministic oracle: ALL return values permitted by canSpawnChildInvocation's LemmaScript contract
+  pure def canSpawnChildInvocation_valid(parent: InvocationRecord, gen: GenRecord, steps: List[InFlightStep]): Set[bool] =
+    Set(true, false).filter(_r => canSpawnChildInvocation_ensures(parent, gen, steps, _r))
+
+  pure def fenceInvocationSubtree(invs: List[InvocationRecord], rootId: int): List[InvocationRecord] =
+    invs.foldl([], (_acc, h) => _acc.append((if (((rootId).in(h.ancestors) or (h.invokeId == rootId))) { ...h, active: (if ((h.invokeId == rootId)) false else h.active), fenced: true } else h)))
+
+  pure def fenceInvocationSubtree_ensures(invs: List[InvocationRecord], rootId: int, res: List[InvocationRecord]): bool =
+    ((res.length() == invs.length())) and
+    (invs.indices().forall(i => ((((((res[i].invokeId == invs[i].invokeId) and (res[i].parentId == invs[i].parentId)) and (res[i].stepId == invs[i].stepId)) and (res[i].genId == invs[i].genId)) and (res[i].mode == invs[i].mode)) and (res[i].ancestors == invs[i].ancestors)))) and
+    (invs.indices().forall(i => (res[i].fenced == ((invs[i].fenced or (rootId).in(invs[i].ancestors)) or (invs[i].invokeId == rootId))))) and
+    (invs.indices().forall(i => (res[i].active == (if ((invs[i].invokeId == rootId)) false else invs[i].active))))
+
+  pure def fenceStepInvocations(invs: List[InvocationRecord], stepId: int): List[InvocationRecord] =
+    invs.foldl([], (_acc, h) => _acc.append((if ((h.stepId == stepId)) { ...h, fenced: true } else h)))
+
+  pure def fenceStepInvocations_ensures(invs: List[InvocationRecord], stepId: int, res: List[InvocationRecord]): bool =
+    ((res.length() == invs.length())) and
+    (invs.indices().forall(i => (((((((res[i].invokeId == invs[i].invokeId) and (res[i].parentId == invs[i].parentId)) and (res[i].stepId == invs[i].stepId)) and (res[i].genId == invs[i].genId)) and (res[i].mode == invs[i].mode)) and (res[i].ancestors == invs[i].ancestors)) and (res[i].active == invs[i].active)))) and
+    (invs.indices().forall(i => (res[i].fenced == (invs[i].fenced or (invs[i].stepId == stepId)))))
+
+  pure def fenceGenerationInvocations(invs: List[InvocationRecord], genId: int): List[InvocationRecord] =
+    invs.foldl([], (_acc, h) => _acc.append((if ((h.genId == genId)) { ...h, fenced: true } else h)))
+
+  pure def fenceGenerationInvocations_ensures(invs: List[InvocationRecord], genId: int, res: List[InvocationRecord]): bool =
+    ((res.length() == invs.length())) and
+    (invs.indices().forall(i => (((((((res[i].invokeId == invs[i].invokeId) and (res[i].parentId == invs[i].parentId)) and (res[i].stepId == invs[i].stepId)) and (res[i].genId == invs[i].genId)) and (res[i].mode == invs[i].mode)) and (res[i].ancestors == invs[i].ancestors)) and (res[i].active == invs[i].active)))) and
+    (invs.indices().forall(i => (res[i].fenced == (invs[i].fenced or (invs[i].genId == genId)))))
+
+  pure def countAuthorizedLiveInvocation(invs: List[InvocationRecord], steps: List[InFlightStep], invokeId: int): int =
+    invs.foldl(0, (_acc, _el) => {
+      val h = _el
+      val ok = (((((h.invokeId == invokeId) and h.active) and not(h.fenced)) and (h.mode == "live")) and ((h.stepId < 0) or (countRunningStep(steps, h.stepId) > 0)))
+      _acc + ((if (ok) 1 else 0))
+    })
+
+  pure def countAuthorizedLiveInvocation_ensures(invs: List[InvocationRecord], steps: List[InFlightStep], invokeId: int, res: int): bool =
+    ((res >= 0)) and
+    ((res <= invs.length())) and
+    (((res == 0) iff invs.indices().forall(i => (((((invs[i].invokeId != invokeId) or not(invs[i].active)) or invs[i].fenced) or (invs[i].mode != "live")) or ((invs[i].stepId >= 0) and (countRunningStep(steps, invs[i].stepId) == 0))))))
+
+  // Nondeterministic oracle: ALL return values permitted by countAuthorizedLiveInvocation's LemmaScript contract
+  pure def countAuthorizedLiveInvocation_valid(invs: List[InvocationRecord], steps: List[InFlightStep], invokeId: int): Set[int] =
+    0.to(invs.length()).filter(_r => countAuthorizedLiveInvocation_ensures(invs, steps, invokeId, _r))
+
+  pure def canApplyLiveEffect(inv: InvocationRecord, gen: GenRecord, steps: List[InFlightStep]): bool =
+    (((((((((inv.active and not(inv.fenced)) and (inv.mode == "live")) and (inv.genId == gen.genId)) and gen.committed) and not(gen.reclaiming)) and not(gen.terminated)) and gen.wellFormed) and gen.capsSafe) and ((inv.stepId < 0) or (countRunningStep(steps, inv.stepId) > 0)))
+
+  pure def canApplyLiveEffect_ensures(inv: InvocationRecord, gen: GenRecord, steps: List[InFlightStep], res: bool): bool =
+    ((res == (((((((((inv.active and not(inv.fenced)) and (inv.mode == "live")) and (inv.genId == gen.genId)) and gen.committed) and not(gen.reclaiming)) and not(gen.terminated)) and gen.wellFormed) and gen.capsSafe) and ((inv.stepId < 0) or (countRunningStep(steps, inv.stepId) > 0)))))
+
+  // Nondeterministic oracle: ALL return values permitted by canApplyLiveEffect's LemmaScript contract
+  pure def canApplyLiveEffect_valid(inv: InvocationRecord, gen: GenRecord, steps: List[InFlightStep]): Set[bool] =
+    Set(true, false).filter(_r => canApplyLiveEffect_ensures(inv, gen, steps, _r))
 
   pure def canProposeCaps(proposerCaps: Set[str], requestedCaps: Set[str], proposeCap: str, rootCap: str): bool =
     (((proposeCap).in(proposerCaps) and not((rootCap).in(requestedCaps))) and requestedCaps.forall(c => (c).in(proposerCaps)))
@@ -90,15 +188,15 @@ module keel_contracts {
   pure def canAuthorize_valid(callerCaps: Set[str], requiredCap: str): Set[bool] =
     Set(true, false).filter(_r => canAuthorize_ensures(callerCaps, requiredCap, _r))
 
-  pure def canStageGeneration(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool =
-    ((((SwapPhase_is_idle(swap) and (baseGenId == activeGenId)) and proposerAllowed) and wellFormed) and capsSafe)
+  pure def canStageGeneration(swap: SwapPhase, baseGenId: int, activeGenId: int, originInvokeId: int, invs: List[InvocationRecord], steps: List[InFlightStep], proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool =
+    (((((SwapPhase_is_idle(swap) and (baseGenId == activeGenId)) and ((originInvokeId < 0) or (countAuthorizedLiveInvocation(invs, steps, originInvokeId) > 0))) and proposerAllowed) and wellFormed) and capsSafe)
 
-  pure def canStageGeneration_ensures(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool, res: bool): bool =
-    ((res == ((((SwapPhase_is_idle(swap) and (baseGenId == activeGenId)) and proposerAllowed) and wellFormed) and capsSafe)))
+  pure def canStageGeneration_ensures(swap: SwapPhase, baseGenId: int, activeGenId: int, originInvokeId: int, invs: List[InvocationRecord], steps: List[InFlightStep], proposerAllowed: bool, wellFormed: bool, capsSafe: bool, res: bool): bool =
+    ((res == (((((SwapPhase_is_idle(swap) and (baseGenId == activeGenId)) and ((originInvokeId < 0) or (countAuthorizedLiveInvocation(invs, steps, originInvokeId) > 0))) and proposerAllowed) and wellFormed) and capsSafe)))
 
   // Nondeterministic oracle: ALL return values permitted by canStageGeneration's LemmaScript contract
-  pure def canStageGeneration_valid(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): Set[bool] =
-    Set(true, false).filter(_r => canStageGeneration_ensures(swap, baseGenId, activeGenId, proposerAllowed, wellFormed, capsSafe, _r))
+  pure def canStageGeneration_valid(swap: SwapPhase, baseGenId: int, activeGenId: int, originInvokeId: int, invs: List[InvocationRecord], steps: List[InFlightStep], proposerAllowed: bool, wellFormed: bool, capsSafe: bool): Set[bool] =
+    Set(true, false).filter(_r => canStageGeneration_ensures(swap, baseGenId, activeGenId, originInvokeId, invs, steps, proposerAllowed, wellFormed, capsSafe, _r))
 
   pure def canBeginShadow(swap: SwapPhase, candidateId: int): bool =
     (SwapPhase_is_staged(swap) and (SwapPhase_candidateId(swap) == candidateId))
@@ -110,15 +208,15 @@ module keel_contracts {
   pure def canBeginShadow_valid(swap: SwapPhase, candidateId: int): Set[bool] =
     Set(true, false).filter(_r => canBeginShadow_ensures(swap, candidateId, _r))
 
-  pure def canCommitGeneration(swap: SwapPhase, candidate: GenRecord): bool =
-    (((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.reclaiming)) and not(candidate.terminated))
+  pure def canCommitGeneration(swap: SwapPhase, candidate: GenRecord, invs: List[InvocationRecord], steps: List[InFlightStep]): bool =
+    ((((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and ((SwapPhase_originInvokeId(swap) < 0) or (countAuthorizedLiveInvocation(invs, steps, SwapPhase_originInvokeId(swap)) > 0))) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.reclaiming)) and not(candidate.terminated))
 
-  pure def canCommitGeneration_ensures(swap: SwapPhase, candidate: GenRecord, res: bool): bool =
-    ((res == (((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.reclaiming)) and not(candidate.terminated))))
+  pure def canCommitGeneration_ensures(swap: SwapPhase, candidate: GenRecord, invs: List[InvocationRecord], steps: List[InFlightStep], res: bool): bool =
+    ((res == ((((((((SwapPhase_is_shadow(swap) and (SwapPhase_candidateId(swap) == candidate.genId)) and ((SwapPhase_originInvokeId(swap) < 0) or (countAuthorizedLiveInvocation(invs, steps, SwapPhase_originInvokeId(swap)) > 0))) and candidate.wellFormed) and candidate.capsSafe) and candidate.shadowPassed) and not(candidate.committed)) and not(candidate.reclaiming)) and not(candidate.terminated))))
 
   // Nondeterministic oracle: ALL return values permitted by canCommitGeneration's LemmaScript contract
-  pure def canCommitGeneration_valid(swap: SwapPhase, candidate: GenRecord): Set[bool] =
-    Set(true, false).filter(_r => canCommitGeneration_ensures(swap, candidate, _r))
+  pure def canCommitGeneration_valid(swap: SwapPhase, candidate: GenRecord, invs: List[InvocationRecord], steps: List[InFlightStep]): Set[bool] =
+    Set(true, false).filter(_r => canCommitGeneration_ensures(swap, candidate, invs, steps, _r))
 
   pure def canAbortSwap(swap: SwapPhase): bool =
     not(SwapPhase_is_idle(swap))

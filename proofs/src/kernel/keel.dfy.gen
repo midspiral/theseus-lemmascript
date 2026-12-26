@@ -20,13 +20,17 @@ method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
   }
 }
 
-datatype SwapPhase = idle | staged(candidateId: int) | shadow(candidateId: int)
+datatype SwapPhase = idle | staged(candidateId: int, originInvokeId: int) | shadow(candidateId: int, originInvokeId: int)
 
 datatype StepStatus = running | aborting
+
+datatype EffectMode = live | shadow
 
 datatype InFlightStep = InFlightStep(stepId: int, sessionId: int, genId: int, status: StepStatus)
 
 datatype GenRecord = GenRecord(genId: int, parentId: int, wellFormed: bool, capsSafe: bool, shadowPassed: bool, committed: bool, reclaiming: bool, terminated: bool)
+
+datatype InvocationRecord = InvocationRecord(invokeId: int, parentId: int, stepId: int, genId: int, mode: EffectMode, ancestors: set<int>, active: bool, fenced: bool)
 
 function countPinnedSteps(steps: seq<InFlightStep>, genId: int): int
 {
@@ -55,6 +59,22 @@ lemma countSessionSteps_ensures(steps: seq<InFlightStep>, sessionId: int)
   ensures (countSessionSteps(steps, sessionId) >= 0)
   ensures (countSessionSteps(steps, sessionId) <= |steps|)
   ensures ((countSessionSteps(steps, sessionId) == 0) <==> forall i: int :: ((0 <= i) ==> (i < |steps|) ==> (steps[i].sessionId != sessionId)))
+{
+}
+
+function countRunningStep(steps: seq<InFlightStep>, stepId: int): int
+{
+  if (|steps| == 0) then
+    0
+  else
+    var hit := ((steps[0].stepId == stepId) && steps[0].status.running?);
+    ((if hit then 1 else 0) + countRunningStep(steps[1..], stepId))
+}
+
+lemma countRunningStep_ensures(steps: seq<InFlightStep>, stepId: int)
+  ensures (countRunningStep(steps, stepId) >= 0)
+  ensures (countRunningStep(steps, stepId) <= |steps|)
+  ensures ((countRunningStep(steps, stepId) == 0) <==> forall i: int :: ((0 <= i) ==> (i < |steps|) ==> ((steps[i].stepId != stepId) || (!steps[i].status.running?))))
 {
 }
 
@@ -99,6 +119,119 @@ lemma removeStep_ensures(steps: seq<InFlightStep>, stepId: int)
 {
 }
 
+function childEffectMode(parentMode: EffectMode, genCommitted: bool): EffectMode
+{
+  if (parentMode.shadow? || !(genCommitted)) then
+    EffectMode.shadow
+  else
+    EffectMode.live
+}
+
+lemma childEffectMode_ensures(parentMode: EffectMode, genCommitted: bool)
+  ensures (childEffectMode(parentMode, genCommitted) == (if (parentMode.shadow? || !(genCommitted)) then EffectMode.shadow else EffectMode.live))
+  ensures (parentMode.shadow? ==> childEffectMode(parentMode, genCommitted).shadow?)
+  ensures (!(genCommitted) ==> childEffectMode(parentMode, genCommitted).shadow?)
+{
+}
+
+function canSpawnChildInvocation(parent: InvocationRecord, gen: GenRecord, steps: seq<InFlightStep>): bool
+{
+  (((((parent.active && !(parent.fenced)) && (parent.genId == gen.genId)) && !(gen.reclaiming)) && !(gen.terminated)) && ((parent.stepId < 0) || (countRunningStep(steps, parent.stepId) > 0)))
+}
+
+lemma canSpawnChildInvocation_ensures(parent: InvocationRecord, gen: GenRecord, steps: seq<InFlightStep>)
+  ensures (canSpawnChildInvocation(parent, gen, steps) == (((((parent.active && !(parent.fenced)) && (parent.genId == gen.genId)) && !(gen.reclaiming)) && !(gen.terminated)) && ((parent.stepId < 0) || (countRunningStep(steps, parent.stepId) > 0))))
+{
+}
+
+function fenceInvocationSubtree(invs: seq<InvocationRecord>, rootId: int): seq<InvocationRecord>
+{
+  if (|invs| == 0) then
+    []
+  else
+    var h := invs[0];
+    var rest := fenceInvocationSubtree(invs[1..], rootId);
+    if ((rootId in h.ancestors) || (h.invokeId == rootId)) then
+      ([h.(active := (if (h.invokeId == rootId) then false else h.active), fenced := true)] + rest)
+    else
+      ([h] + rest)
+}
+
+lemma fenceInvocationSubtree_ensures(invs: seq<InvocationRecord>, rootId: int)
+  ensures (|fenceInvocationSubtree(invs, rootId)| == |invs|)
+  ensures forall i: int :: ((0 <= i) ==> (i < |invs|) ==> ((((((fenceInvocationSubtree(invs, rootId)[i].invokeId == invs[i].invokeId) && (fenceInvocationSubtree(invs, rootId)[i].parentId == invs[i].parentId)) && (fenceInvocationSubtree(invs, rootId)[i].stepId == invs[i].stepId)) && (fenceInvocationSubtree(invs, rootId)[i].genId == invs[i].genId)) && (fenceInvocationSubtree(invs, rootId)[i].mode == invs[i].mode)) && (fenceInvocationSubtree(invs, rootId)[i].ancestors == invs[i].ancestors)))
+  ensures forall i: int :: ((0 <= i) ==> (i < |invs|) ==> (fenceInvocationSubtree(invs, rootId)[i].fenced == ((invs[i].fenced || (rootId in invs[i].ancestors)) || (invs[i].invokeId == rootId))))
+  ensures forall i: int :: ((0 <= i) ==> (i < |invs|) ==> (fenceInvocationSubtree(invs, rootId)[i].active == (if (invs[i].invokeId == rootId) then false else invs[i].active)))
+{
+}
+
+function fenceStepInvocations(invs: seq<InvocationRecord>, stepId: int): seq<InvocationRecord>
+{
+  if (|invs| == 0) then
+    []
+  else
+    var h := invs[0];
+    var rest := fenceStepInvocations(invs[1..], stepId);
+    if (h.stepId == stepId) then
+      ([h.(fenced := true)] + rest)
+    else
+      ([h] + rest)
+}
+
+lemma fenceStepInvocations_ensures(invs: seq<InvocationRecord>, stepId: int)
+  ensures (|fenceStepInvocations(invs, stepId)| == |invs|)
+  ensures forall i: int :: ((0 <= i) ==> (i < |invs|) ==> (((((((fenceStepInvocations(invs, stepId)[i].invokeId == invs[i].invokeId) && (fenceStepInvocations(invs, stepId)[i].parentId == invs[i].parentId)) && (fenceStepInvocations(invs, stepId)[i].stepId == invs[i].stepId)) && (fenceStepInvocations(invs, stepId)[i].genId == invs[i].genId)) && (fenceStepInvocations(invs, stepId)[i].mode == invs[i].mode)) && (fenceStepInvocations(invs, stepId)[i].ancestors == invs[i].ancestors)) && (fenceStepInvocations(invs, stepId)[i].active == invs[i].active)))
+  ensures forall i: int :: ((0 <= i) ==> (i < |invs|) ==> (fenceStepInvocations(invs, stepId)[i].fenced == (invs[i].fenced || (invs[i].stepId == stepId))))
+{
+}
+
+function fenceGenerationInvocations(invs: seq<InvocationRecord>, genId: int): seq<InvocationRecord>
+{
+  if (|invs| == 0) then
+    []
+  else
+    var h := invs[0];
+    var rest := fenceGenerationInvocations(invs[1..], genId);
+    if (h.genId == genId) then
+      ([h.(fenced := true)] + rest)
+    else
+      ([h] + rest)
+}
+
+lemma fenceGenerationInvocations_ensures(invs: seq<InvocationRecord>, genId: int)
+  ensures (|fenceGenerationInvocations(invs, genId)| == |invs|)
+  ensures forall i: int :: ((0 <= i) ==> (i < |invs|) ==> (((((((fenceGenerationInvocations(invs, genId)[i].invokeId == invs[i].invokeId) && (fenceGenerationInvocations(invs, genId)[i].parentId == invs[i].parentId)) && (fenceGenerationInvocations(invs, genId)[i].stepId == invs[i].stepId)) && (fenceGenerationInvocations(invs, genId)[i].genId == invs[i].genId)) && (fenceGenerationInvocations(invs, genId)[i].mode == invs[i].mode)) && (fenceGenerationInvocations(invs, genId)[i].ancestors == invs[i].ancestors)) && (fenceGenerationInvocations(invs, genId)[i].active == invs[i].active)))
+  ensures forall i: int :: ((0 <= i) ==> (i < |invs|) ==> (fenceGenerationInvocations(invs, genId)[i].fenced == (invs[i].fenced || (invs[i].genId == genId))))
+{
+}
+
+function countAuthorizedLiveInvocation(invs: seq<InvocationRecord>, steps: seq<InFlightStep>, invokeId: int): int
+{
+  if (|invs| == 0) then
+    0
+  else
+    var h := invs[0];
+    var ok := (((((h.invokeId == invokeId) && h.active) && !(h.fenced)) && h.mode.live?) && ((h.stepId < 0) || (countRunningStep(steps, h.stepId) > 0)));
+    ((if ok then 1 else 0) + countAuthorizedLiveInvocation(invs[1..], steps, invokeId))
+}
+
+lemma countAuthorizedLiveInvocation_ensures(invs: seq<InvocationRecord>, steps: seq<InFlightStep>, invokeId: int)
+  ensures (countAuthorizedLiveInvocation(invs, steps, invokeId) >= 0)
+  ensures (countAuthorizedLiveInvocation(invs, steps, invokeId) <= |invs|)
+  ensures ((countAuthorizedLiveInvocation(invs, steps, invokeId) == 0) <==> forall i: int :: ((0 <= i) ==> (i < |invs|) ==> (((((invs[i].invokeId != invokeId) || !(invs[i].active)) || invs[i].fenced) || (!invs[i].mode.live?)) || ((invs[i].stepId >= 0) && (countRunningStep(steps, invs[i].stepId) == 0)))))
+{
+}
+
+function canApplyLiveEffect(inv: InvocationRecord, gen: GenRecord, steps: seq<InFlightStep>): bool
+{
+  (((((((((inv.active && !(inv.fenced)) && inv.mode.live?) && (inv.genId == gen.genId)) && gen.committed) && !(gen.reclaiming)) && !(gen.terminated)) && gen.wellFormed) && gen.capsSafe) && ((inv.stepId < 0) || (countRunningStep(steps, inv.stepId) > 0)))
+}
+
+lemma canApplyLiveEffect_ensures(inv: InvocationRecord, gen: GenRecord, steps: seq<InFlightStep>)
+  ensures (canApplyLiveEffect(inv, gen, steps) == (((((((((inv.active && !(inv.fenced)) && inv.mode.live?) && (inv.genId == gen.genId)) && gen.committed) && !(gen.reclaiming)) && !(gen.terminated)) && gen.wellFormed) && gen.capsSafe) && ((inv.stepId < 0) || (countRunningStep(steps, inv.stepId) > 0))))
+{
+}
+
 function canAuthorize(callerCaps: set<string>, requiredCap: string): bool
 {
   ((requiredCap == "") || (requiredCap in callerCaps))
@@ -109,13 +242,13 @@ lemma canAuthorize_ensures(callerCaps: set<string>, requiredCap: string)
 {
 }
 
-function canStageGeneration(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool
+function canStageGeneration(swap: SwapPhase, baseGenId: int, activeGenId: int, originInvokeId: int, invs: seq<InvocationRecord>, steps: seq<InFlightStep>, proposerAllowed: bool, wellFormed: bool, capsSafe: bool): bool
 {
-  ((((swap.idle? && (baseGenId == activeGenId)) && proposerAllowed) && wellFormed) && capsSafe)
+  (((((swap.idle? && (baseGenId == activeGenId)) && ((originInvokeId < 0) || (countAuthorizedLiveInvocation(invs, steps, originInvokeId) > 0))) && proposerAllowed) && wellFormed) && capsSafe)
 }
 
-lemma canStageGeneration_ensures(swap: SwapPhase, baseGenId: int, activeGenId: int, proposerAllowed: bool, wellFormed: bool, capsSafe: bool)
-  ensures (canStageGeneration(swap, baseGenId, activeGenId, proposerAllowed, wellFormed, capsSafe) == ((((swap.idle? && (baseGenId == activeGenId)) && proposerAllowed) && wellFormed) && capsSafe))
+lemma canStageGeneration_ensures(swap: SwapPhase, baseGenId: int, activeGenId: int, originInvokeId: int, invs: seq<InvocationRecord>, steps: seq<InFlightStep>, proposerAllowed: bool, wellFormed: bool, capsSafe: bool)
+  ensures (canStageGeneration(swap, baseGenId, activeGenId, originInvokeId, invs, steps, proposerAllowed, wellFormed, capsSafe) == (((((swap.idle? && (baseGenId == activeGenId)) && ((originInvokeId < 0) || (countAuthorizedLiveInvocation(invs, steps, originInvokeId) > 0))) && proposerAllowed) && wellFormed) && capsSafe))
 {
 }
 
@@ -129,13 +262,13 @@ lemma canBeginShadow_ensures(swap: SwapPhase, candidateId: int)
 {
 }
 
-function canCommitGeneration(swap: SwapPhase, candidate: GenRecord): bool
+function canCommitGeneration(swap: SwapPhase, candidate: GenRecord, invs: seq<InvocationRecord>, steps: seq<InFlightStep>): bool
 {
-  (((((((swap.shadow? && (swap.candidateId == candidate.genId)) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.reclaiming)) && !(candidate.terminated))
+  ((((((((swap.shadow? && (swap.candidateId == candidate.genId)) && ((swap.originInvokeId < 0) || (countAuthorizedLiveInvocation(invs, steps, swap.originInvokeId) > 0))) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.reclaiming)) && !(candidate.terminated))
 }
 
-lemma canCommitGeneration_ensures(swap: SwapPhase, candidate: GenRecord)
-  ensures (canCommitGeneration(swap, candidate) == (((((((swap.shadow? && (swap.candidateId == candidate.genId)) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.reclaiming)) && !(candidate.terminated)))
+lemma canCommitGeneration_ensures(swap: SwapPhase, candidate: GenRecord, invs: seq<InvocationRecord>, steps: seq<InFlightStep>)
+  ensures (canCommitGeneration(swap, candidate, invs, steps) == ((((((((swap.shadow? && (swap.candidateId == candidate.genId)) && ((swap.originInvokeId < 0) || (countAuthorizedLiveInvocation(invs, steps, swap.originInvokeId) > 0))) && candidate.wellFormed) && candidate.capsSafe) && candidate.shadowPassed) && !(candidate.committed)) && !(candidate.reclaiming)) && !(candidate.terminated)))
 {
 }
 

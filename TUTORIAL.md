@@ -40,7 +40,7 @@ You'll watch a live agent session:
 4. Propose an **infinite-loop plugin** (`while (true) {}`), have shadow execution time out and hard-reclaim its Worker isolate via `worker.terminate()`, leaving the active generation untouched.
 5. Hold a step deterministically pinned to an older generation across two concurrent upgrades while a second session runs immediately on the newest generation, reclaim the older generation the instant the pinned step completes, and perform a **multi-hop rollback** all the way back to the Bootstrap Keel (**Gen 0**).
 
-Run the entire verification and test suite (`typecheck` + 83 Dafny VCs + `gen-check` + Quint simulation + 5 negative controls + 76 live MBT traces + 30 e2e & regression tests + demo):
+Run the entire verification and test suite (`typecheck` + 108 Dafny VCs + `gen-check` + Quint simulation + 8 negative controls + 116 live MBT traces + 31 e2e & regression tests + demo):
 
 ```sh
 npm run verify
@@ -235,14 +235,14 @@ See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertise
                                 │ Direct calls to verified pure functions
 ┌───────────────────────────────▼─────────────────────────────────────────┐
 │ Layer 1: LemmaScript-Verified Kernel (`src/kernel/*.ts` -> Dafny)       │
-│   keel.ts (32 VCs)      — swap/baseGenId, split-phase RCU, session excl │
+│   keel.ts (57 VCs)      — swap/origin/effects/subtree-fence/RCU/session │
 │   protocols.ts (51 VCs) — cap attenuation, unique keys, retraction, perm│
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ `lemmascript-quint check` (zero duplication)
 ┌───────────────────────────────▼─────────────────────────────────────────┐
-│ Layer 2: Multi-Actor Concurrency (`specs/keel.qnt` -> TLC + mutate+MBT) │
-│   256,704 distinct TLC states (depth 28), 5 negative controls, 8 invs   │
-│   runQuintMBT replays 76 live traces against Vessel & real Workers      │
+│ Layer 2: Multi-Actor Concurrency (`specs/keel.qnt` & `specs/effects.qnt`)│
+│   321,252 + 38,707 distinct TLC states, 8 negative controls, 16 invs    │
+│   runQuintMBT replays 116 live traces (incl. nested-Worker effects MBT) │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -255,8 +255,8 @@ See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertise
    - `generationWellFormed(mods, protos, contribs)` verifies unique module IDs, unique protocol IDs, unique `(protocolId, id)` contribution keys (`uniqueContributionIds`), existing protocol owners, capability authorization (`hasCapability`), exact `(target.moduleId, target.version)` matches, and `"unique"` cardinality `<= 1`.
    - `attenuateCaps` and `generationCapsSafe` prove monotone non-escalation (`granted ⊆ proposerCaps` and `rootCap ∉ granted`).
 
-2. **[`src/kernel/keel.ts`](src/kernel/keel.ts)** holds the **generational swap, stale-proposal, rollback, split-phase RCU reclamation, and same-session exclusion guards** proved in Dafny (`proofs/src/kernel/keel.dfy`, **32 VCs**) **AND** strictly lowered by `lemmascript-quint` into [`src/kernel/keel.contracts.qnt`](src/kernel/keel.contracts.qnt):
-   - Avoids `null`/`undefined` (uses discriminated union `SwapPhase = Idle | Staged | Shadow` and `-1` sentinel for `parentId`/`rollbackGenId`), so `lemmascript-quint` emits every type, structural list fold (`countPinnedSteps`, `countSessionSteps`, `markStepAborting`), `*_ensures` predicate, and nondeterministic `*_valid` oracle with zero omitted functions.
+2. **[`src/kernel/keel.ts`](src/kernel/keel.ts)** holds the **generational swap, origin-authorized commit, invocation-tree effect authorization, rollback, split-phase RCU reclamation, and same-session exclusion guards** proved in Dafny (`proofs/src/kernel/keel.dfy`, **57 VCs** including 4 unbounded algebraic theorems) **AND** strictly lowered by `lemmascript-quint` into [`src/kernel/keel.contracts.qnt`](src/kernel/keel.contracts.qnt):
+   - Avoids `null`/`undefined` (uses discriminated union `SwapPhase = Idle | Staged(candidateId, originInvokeId) | Shadow(candidateId, originInvokeId)`, closed `ancestors: Set<number>` on `InvocationRecord`, and `-1` sentinels), so `lemmascript-quint` emits every type, structural list fold (`countPinnedSteps`, `countSessionSteps`, `countRunningStep`, `countAuthorizedLiveInvocation`, `fenceInvocationSubtree`, `fenceStepInvocations`, `fenceGenerationInvocations`, `markStepAborting`), `*_ensures` predicate, and nondeterministic `*_valid` oracle with zero omitted functions.
 
 ---
 
@@ -275,9 +275,12 @@ Even after Bug 1 was fixed, the initial Quint spec modeled worker termination as
 
 Both `specs/keel.qnt` (exhaustively verified by TLC + negative control `keel_bug_async_reclaim.qnt`) and the real Worker-Thread MBT driver now interleave rollbacks and upgrades *between* `beginTerminateGeneration` and `completeTerminateGeneration`.
 
-#### Bugs 3 & 4 — Same-session transcript clobbering & stale proposals after rollback
+#### Bugs 3, 4 & 5 — Same-session races, stale proposals, and invocation-lifetime effect authorization
 - **Same-session exclusion:** `canStartStep` enforces `countSessionSteps(steps, sessionId) === 0` (`SessionExclusionInv` in TLC + negative control `keel_bug_session_race.qnt`), and `Vessel.launchPinnedStep` queues overlapping turns FIFO per session so unrelated sessions still run concurrently across generations.
 - **Stale proposals:** `canStageGeneration` enforces `baseGenId === activeGenId` (`SwapCandidateInv` in TLC + negative control `keel_bug_stale_proposal.qnt`), preventing a turn pinned to a rolled-back generation from resurrecting rolled-back plugins.
+- **Invocation lifetime & effect authorization (unified kernel principle):** Reviews exposed a family of nested-async bugs (`Promise.race` leaving detached children able to overwrite session state or commit a raced `evolve.propose`, shadow children writing live state after candidate promotion, and an aborted turn's pending evolution still committing via the 7-step trace `startStep → stage → beginShadow → abortStep → finishStep → shadowPass → commit`). Rather than leaving these solely in runtime glue, Theseus lifts `InvocationRecord` (with closed `ancestors: Set<number>` and frozen `mode: "live" | "shadow"`) and `originInvokeId` on `SwapPhase` directly into `keel.ts`, enforcing one unifying verified principle:
+  > *Every host effect must belong to a still-authorized computation, including at the instant an asynchronous effect commits.*
+  Proved unbounded in Dafny (`Lemma_FenceSubtreeBlocksAllDescendants`, `Lemma_ShadowNeverProducesLiveEffect`, `Lemma_FencedOriginCannotCommit`, `Lemma_AbortedStepOriginCannotCommit`), exhaustively model-checked in `specs/keel.qnt` + `specs/effects.qnt` (+ 3 new negative controls `keel_bug_aborted_commit.qnt`, `effects_bug_race_orphan.qnt`, `effects_bug_shadow_leak.qnt`), and replayed against real nested Node Worker Threads in `tests/keel_mbt.spec.ts`.
 
 ---
 
@@ -286,13 +289,16 @@ Both `specs/keel.qnt` (exhaustively verified by TLC + negative control `keel_bug
 1. **Contract Emission (`lemmascript-quint check src/kernel/keel.ts`):**
    Reads LemmaScript's Typed IR (`lsc info --typed --bodies`) and generates `src/kernel/keel.contracts.qnt` with `*_ensures` predicates and nondeterministic `*_valid` oracles.
 2. **Exhaustive Model Checking (`npm run verify:tlc`):**
-   `specs/keel.qnt` checks all **8 safety invariants** (`ActiveGenSoundInv`, `UnbrickableRollbackInv`, `RcuPinningInv`, `SwapCandidateInv`, `CommittedSoundInv`, `SessionExclusionInv`, `ReclaimingExclusiveInv`, `NoBadTransitionInv`) across **256,704 distinct reachable TLC states** (`1,167,129` generated, depth 28, 0 violations in 2s). Five negative controls (`keel_bug_no_rcu.qnt`, `keel_bug_escalation.qnt`, `keel_bug_async_reclaim.qnt`, `keel_bug_session_race.qnt`, `keel_bug_stale_proposal.qnt`) confirm both TLC and the simulator catch each dropped guard.
+   - `specs/keel.qnt` checks all **9 safety invariants** (`ActiveGenSoundInv`, `UnbrickableRollbackInv`, `RcuPinningInv`, `SwapCandidateInv`, `CommittedSoundInv`, `SessionExclusionInv`, `ReclaimingExclusiveInv`, `OriginAuthorizedCommitInv`, `NoBadTransitionInv`) across **321,252 distinct reachable TLC states** (`1,523,985` generated, depth 28, 0 violations in 15s).
+   - `specs/effects.qnt` checks all **7 invocation-tree & effect-authorization invariants** (`AncestorClosureInv`, `AncestorFenceClosedInv`, `ShadowMonotonicInv`, `NoAuthorizedShadowOnLiveGenInv`, `OriginAuthorizedCommitInv`, `NoUnauthorizedLiveEffectInv`, `NoBadTransitionInv`) across **38,707 distinct reachable TLC states** (`309,264` generated, depth 15, 0 violations in 1.5s).
+   - **8 negative controls** (`keel_bug_no_rcu.qnt`, `keel_bug_escalation.qnt`, `keel_bug_async_reclaim.qnt`, `keel_bug_session_race.qnt`, `keel_bug_stale_proposal.qnt`, `keel_bug_aborted_commit.qnt`, `effects_bug_race_orphan.qnt`, `effects_bug_shadow_leak.qnt`) confirm both TLC and the simulator catch every dropped guard.
 3. **Contract Adequacy / Mutation Testing (`npm run verify:mutate`):**
-   `lemmascript-quint mutate` challenges 38 `//@ ensures` sub-conjuncts on `keel.ts`, killing **13 core conjuncts** in 300-sample simulation (including `baseGenId === activeGenId` in 13 states, `countSessionSteps === 0` in 11 states, `canCompleteTerminateGeneration`'s `g.reclaiming` in 3 states, RCU pinning, `shadowPassed`, capability subset, and well-formedness) with 0 emit/typecheck/runtime errors.
+   `lemmascript-quint mutate` challenges 40 sub-conjuncts against `specs/keel.qnt` (killing **19/40**) and 31 sub-conjuncts against `specs/effects.qnt` (killing **5/31**) in 300-sample simulation — killing `originInvokeId` checks on both `canStageGeneration` and `canCommitGeneration`, `!parent.fenced` and `!inv.fenced`, `baseGenId === activeGenId`, `countSessionSteps === 0`, split-phase `g.reclaiming`, RCU pinning, `shadowPassed`, capability subset, and well-formedness — with 0 emit/typecheck/runtime errors.
 4. **Live Model-Based Testing (`tests/keel_mbt.spec.ts`):**
-   `runQuintMBT` replays adversarial Quint traces step-by-step against the **real `Vessel` class**, checking canonical projections of `{ gens, nextGenId, activeGenId, rollbackGenId, swap, steps, nextStepId, logLen }` after every step:
-   - **60 control-plane traces (1,494 steps):** 100% coverage of all 11 actions (including split-phase `beginTerminateGeneration` and `completeTerminateGeneration`).
-   - **16 real Worker-Thread traces (363 steps):** spawns real Node Worker Threads, executes live RPC calls, and kicks off `workers.terminateGeneration(gid)` *without awaiting* on `beginTerminateGeneration` so rollbacks and upgrades interleave against live Worker shutdowns.
+   `runQuintMBT` replays adversarial Quint traces step-by-step against the **real `Vessel` class**, checking canonical state projections after every step:
+   - **60 `keel.qnt` control-plane traces (1,486 steps):** 100% coverage of all 11 actions (including `originInvokeId` and split-phase reclamation).
+   - **16 `keel.qnt` real Worker-Thread traces (360 steps):** holds real in-flight Worker invocations open across upgrades/aborts and interleaves live `workers.terminateGeneration(gid)` shutdowns with rollbacks.
+   - **40 `effects.qnt` nested-Worker traces (760 steps):** spawns real nested `protocol.invoke` children and shadow probe children inside Node Worker Threads, triggers `Promise.race`-style early returns, promotes candidates while shadow closures linger, and fires **439 adversarial `cap.call("cell.set")` probes** from live, settled, orphaned, aborted, and promoted-shadow closures, asserting bit-for-bit agreement with `Vessel.log` and `specs/effects.qnt`.
 
 ---
 
@@ -311,9 +317,9 @@ Both `specs/keel.qnt` (exhaustively verified by TLC + negative control `keel_bug
 
 ### 5. Explicit Trust Boundary
 
-- **Formally proved (unbounded Dafny, 83 VCs, 0 `assume`):** Capability attenuation & non-escalation (`attenuateCaps`, `canProposeCaps`, `generationCapsSafe`), exact owner-keyed retraction (`retractOwnerContributions`, `Lemma_RetractExactAfterAdd`), permutation-preserving priority resolution (`resolvePriorityChain`, `Lemma_PermPreservesProtocolCount`), referential `generationWellFormed` (including `uniqueContributionIds`), and all swap / stale-proposal / rollback / split-phase RCU / session-exclusion guards in `keel.ts`.
-- **Exhaustively model-checked (TLC, 256,704 states, depth 28):** Multi-actor concurrent safety across staging, shadow testing, commits, aborts, multi-hop rollbacks, same-session exclusion, stale proposals, and split-phase async RCU worker reclamation (within `MAX_GENS = 4`, `MAX_STEPS = 3`, 2 sessions).
-- **Empirically tested runtime shell (live MBT & e2e — not formally proved in Dafny/TLC):** Bit-for-bit conformance of `Vessel` + real Node Worker Threads to `specs/keel.qnt` (76 traces), boot-time contribution export verification (`worker-entry.mjs`), structured child & host-op cancellation + per-invocation frozen `isShadow` isolation, unified invocation-tree cancellation & immediate `invokeId` fencing (blocking host effects during the 300ms grace period and unwinding already-started `evolve.propose` / hung `shadowRunner`s after cancellation), shadow isolation, host `shadowRunner` enforcement, native OpenAI multi-tool-call protocol + group-safe compaction, non-JSON output normalization, partial-success durability, and 30 e2e + regression tests. Note that forced abort settlement revokes access to host effects immediately via fencing, while an uncooperative JS computation may still exist in the Worker isolate until generation reclamation calls `worker.terminate()` (e.g., via `/rollback` in `demo/chat.ts`).
+- **Formally proved (unbounded Dafny, 108 VCs, 0 `assume`):** Capability attenuation & non-escalation (`attenuateCaps`, `canProposeCaps`, `generationCapsSafe`), exact owner-keyed retraction (`retractOwnerContributions`, `Lemma_RetractExactAfterAdd`), permutation-preserving priority resolution (`resolvePriorityChain`, `Lemma_PermPreservesProtocolCount`), referential `generationWellFormed` (including `uniqueContributionIds`), all swap / stale-proposal / origin-authorized-commit / rollback / split-phase RCU / session-exclusion / invocation-tree subtree-fencing / monotone shadow-mode / live-effect-authorization guards in `keel.ts`, plus 4 unbounded algebraic lemmas (`Lemma_FenceSubtreeBlocksAllDescendants`, `Lemma_ShadowNeverProducesLiveEffect`, `Lemma_FencedOriginCannotCommit`, `Lemma_AbortedStepOriginCannotCommit`).
+- **Exhaustively model-checked (TLC, 321,252 + 38,707 distinct states + 8 negative controls):** Multi-actor concurrent safety across staging, shadow testing, origin-bound commits, aborts, multi-hop rollbacks, same-session exclusion, stale proposals, and split-phase async RCU reclamation (`specs/keel.qnt`, depth 28), PLUS arbitrary-depth invocation trees, `Promise.race` early settlement, shadow-to-live isolation across promotion, and adversarial live-effect probes (`specs/effects.qnt`, depth 15).
+- **Empirically tested runtime shell (live MBT & e2e — bridges verified specs to live Node Worker Threads):** Bit-for-bit conformance of `Vessel` + real Node Worker Threads to BOTH `specs/keel.qnt` (76 traces) and `specs/effects.qnt` (40 nested-Worker traces with 439 adversarial `cell.set` probes), boot-time contribution export verification (`worker-entry.mjs`), 300ms graceful-then-forced settlement for uncooperative hangs, hung host `shadowRunner` unwinding, host `shadowRunner` enforcement, native OpenAI multi-tool-call protocol + group-safe compaction, non-JSON output normalization, partial-success durability, and 31 e2e + regression tests. Note that forced abort settlement revokes access to host effects immediately via kernel-verified fencing, while an uncooperative JS computation may still exist in the Worker isolate until generation reclamation calls `worker.terminate()` (e.g., via `/rollback` in `demo/chat.ts`).
 - **Trusted Computing Base (not formally verified):**
   - **Node.js Worker-Thread / V8 sandbox boundary:** Worker Threads separate heaps and allow hard `worker.terminate()`, *not* adversarial OS-level confinement against malicious code importing `node:fs` or `node:child_process`. Hardening untrusted third-party or adversarial code requires Node's `--permission` model, `module.registerHooks` import filtering, OS subprocesses, or Wasm components—without changing the verified kernel.
   - **External I/O & LLM APIs:** Disk durability of JSONL appends (`DurableVoyageLog`) and external network responses (`src/plugins/api-llm.ts`).
@@ -325,12 +331,12 @@ Both `specs/keel.qnt` (exhaustively verified by TLC + negative control `keel_bug
 | Command | What it runs |
 |---|---|
 | `npm run typecheck` | Strict `tsc --noEmit` across kernel, runtime, plugins, tests, demo |
-| `npm run verify:dafny` | `lsc gen-check` (additions-only) + axiom check + `dafny verify` on `keel.dfy` (32 VCs) & `protocols.dfy` (51 VCs) |
-| `npm run verify:quint` | `lemmascript-quint check` + `quint typecheck` + Quint TS simulation + 5 negative controls |
-| `npm run verify:tlc` | Exhaustive TLC model checking (256,704 distinct states + 5 negative controls) |
-| `npm run verify:mutate` | `lemmascript-quint mutate` contract adequacy check on `keel.ts` (38 clauses) |
-| `npm run test:mbt` | Live `runQuintMBT` against `Vessel` (60 traces / 1,494 steps) + real Node Worker Threads (16 traces / 363 steps) |
-| `npm run test:e2e` | 30 end-to-end Worker-Thread & reviewer regression tests (`vessel_e2e.spec.ts` + `theseus-c87fd6d.test.mjs`) |
+| `npm run verify:dafny` | `lsc gen-check` (additions-only) + axiom check + `dafny verify` on `keel.dfy` (57 VCs) & `protocols.dfy` (51 VCs) |
+| `npm run verify:quint` | `lemmascript-quint check` + `quint typecheck` + Quint TS simulation (`keel.qnt` & `effects.qnt`) + 8 negative controls |
+| `npm run verify:tlc` | Exhaustive TLC model checking (321,252 + 38,707 distinct states + 8 negative controls) |
+| `npm run verify:mutate` | `lemmascript-quint mutate` contract adequacy check on `keel.ts` vs `keel.qnt` (40 clauses) & `effects.qnt` (31 clauses) |
+| `npm run test:mbt` | Live `runQuintMBT` against `Vessel` (60 control-plane + 16 held-Worker + 40 nested-Worker `effects.qnt` traces = 116 traces) |
+| `npm run test:e2e` | 31 end-to-end Worker-Thread & reviewer regression tests (`vessel_e2e.spec.ts` + `theseus-c87fd6d.test.mjs`) |
 | `npm run demo` | Runnable walkthrough of agent-driven self-evolution, safety, fault isolation, RCU & multi-hop rollback |
 | `npm run chat` | Interactive live LLM REPL (`node --env-file=.env demo/chat.ts`, see `.env.example`) |
 | `npm run verify` | Runs `typecheck`, `dafny`, `quint`, `mbt`, `e2e`, and `demo` in one shot |

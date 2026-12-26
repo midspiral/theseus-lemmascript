@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import type { EffectMode } from "../kernel/keel.ts";
 import type {
   GenerationBlueprint,
   HostCapCall,
@@ -32,6 +33,18 @@ export type HostCapHandler = (
   ctx: HostCapContext,
   req: HostCapCall,
 ) => Promise<HostCapReply>;
+
+export interface InvocationLifecycleHooks {
+  onRegisterInvocation?: (params: {
+    genId: number;
+    parentInvokeId?: number;
+    stepId?: number;
+    explicitInvokeId?: number;
+    isShadowSlot: boolean;
+  }) => { ok: true; invokeId: number; mode: EffectMode } | { ok: false; error: string };
+  onFenceTree?: (invokeId: number) => void;
+  onSettleInvocation?: (invokeId: number) => void;
+}
 
 interface PendingInvocation {
   invokeId: number;
@@ -79,10 +92,15 @@ export class WorkerThreadRuntime {
   private nextInvokeId = 1;
   private capHandler: HostCapHandler;
   private readonly defaultAbortGraceMs: number;
+  private readonly lifecycle?: InvocationLifecycleHooks;
 
-  constructor(capHandler: HostCapHandler, options: { abortGraceMs?: number } = {}) {
+  constructor(
+    capHandler: HostCapHandler,
+    options: { abortGraceMs?: number; lifecycle?: InvocationLifecycleHooks } = {},
+  ) {
     this.capHandler = capHandler;
     this.defaultAbortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
+    this.lifecycle = options.lifecycle;
   }
 
   /** Spawn an isolated Worker Thread for `genId`, boot modules, and verify contribution exports. */
@@ -268,16 +286,18 @@ export class WorkerThreadRuntime {
       sessionId: number;
       timeoutMs?: number;
       parentInvokeId?: number;
+      stepId?: number;
+      explicitInvokeId?: number;
       abortGraceMs?: number;
     },
   ): ActiveInvocation<T> {
     const slot = this.slots.get(genId);
-    const invokeId = this.nextInvokeId++;
     const abortGraceMs = params.abortGraceMs ?? this.defaultAbortGraceMs;
 
     if (!slot || slot.terminated) {
+      const fallbackId = params.explicitInvokeId ?? this.nextInvokeId++;
       return {
-        invokeId,
+        invokeId: fallbackId,
         genId,
         abort() {},
         promise: Promise.resolve({
@@ -287,29 +307,55 @@ export class WorkerThreadRuntime {
       };
     }
 
-    // If the parent invocation is ALREADY fenced/aborted, refuse to spawn a child invocation!
-    if (params.parentInvokeId !== undefined) {
-      const parent = this.invocations.get(params.parentInvokeId);
-      if (!parent || parent.fenced || parent.settled) {
+    let invokeId: number;
+    let invokeIsShadow: boolean;
+    const parentEntry =
+      params.parentInvokeId !== undefined ? this.invocations.get(params.parentInvokeId) : undefined;
+
+    if (this.lifecycle?.onRegisterInvocation) {
+      const reg = this.lifecycle.onRegisterInvocation({
+        genId,
+        parentInvokeId: params.parentInvokeId,
+        stepId: params.stepId,
+        explicitInvokeId: params.explicitInvokeId,
+        isShadowSlot: slot.isShadow,
+      });
+      if (!reg.ok) {
         return {
-          invokeId,
+          invokeId: params.explicitInvokeId ?? -1,
           genId,
           abort() {},
           promise: Promise.resolve({
             ok: false,
             aborted: true,
-            error: "Parent invocation is already aborted/fenced",
+            error: reg.error,
           }),
         };
       }
+      invokeId = reg.invokeId;
+      invokeIsShadow = reg.mode === "shadow";
+    } else {
+      invokeId = params.explicitInvokeId ?? this.nextInvokeId++;
+      // Fallback when used standalone without Vessel control plane
+      if (params.parentInvokeId !== undefined) {
+        if (!parentEntry || parentEntry.fenced || parentEntry.settled) {
+          return {
+            invokeId,
+            genId,
+            abort() {},
+            promise: Promise.resolve({
+              ok: false,
+              aborted: true,
+              error: "Parent invocation is already aborted/fenced",
+            }),
+          };
+        }
+      }
+      invokeIsShadow = slot.isShadow || Boolean(parentEntry?.isShadow);
     }
 
     let entry!: PendingInvocation;
     const promise = new Promise<SymbolicCallOutcome<T>>((resolve) => {
-      const parentEntry =
-        params.parentInvokeId !== undefined ? this.invocations.get(params.parentInvokeId) : undefined;
-      // Freeze shadow mode at creation time; children of a shadow invocation stay shadow forever.
-      const invokeIsShadow = slot.isShadow || Boolean(parentEntry?.isShadow);
       entry = {
         invokeId,
         genId,
@@ -375,6 +421,7 @@ export class WorkerThreadRuntime {
     const alreadyFenced = entry.fenced;
     entry.fenced = true;
     entry.abortReason = reason;
+    this.lifecycle?.onFenceTree?.(invokeId);
     if (entry.timeoutTimer) {
       clearTimeout(entry.timeoutTimer);
       entry.timeoutTimer = undefined;
@@ -438,6 +485,7 @@ export class WorkerThreadRuntime {
       const parent = this.invocations.get(entry.parentInvokeId);
       parent?.children.delete(entry.invokeId);
     }
+    this.lifecycle?.onSettleInvocation?.(entry.invokeId);
     entry.resolve(outcome);
   }
 

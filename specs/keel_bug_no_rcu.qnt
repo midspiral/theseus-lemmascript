@@ -54,7 +54,7 @@ module keel_bug_no_rcu {
     }),
     nextGenId' = nextGenId + 1,
     activeGenId' = activeGenId,
-    swap' = Staged({ candidateId: nextGenId }),
+    swap' = Staged({ candidateId: nextGenId, originInvokeId: -1 }),
     steps' = steps,
     nextStepId' = nextStepId,
   }
@@ -66,7 +66,7 @@ module keel_bug_no_rcu {
       gens' = gens,
       nextGenId' = nextGenId,
       activeGenId' = activeGenId,
-      swap' = Shadow({ candidateId: cid }),
+      swap' = Shadow({ candidateId: cid, originInvokeId: -1 }),
       steps' = steps,
       nextStepId' = nextStepId,
     }

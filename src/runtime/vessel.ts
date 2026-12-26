@@ -1,5 +1,6 @@
 import {
   canAbortSwap,
+  canApplyLiveEffect,
   canAuthorize,
   canBeginShadow,
   canBeginTerminateGeneration,
@@ -7,16 +8,24 @@ import {
   canCompleteTerminateGeneration,
   canProposeCaps,
   canRollback,
+  canSpawnChildInvocation,
   canStageGeneration,
   canStartStep,
   canUseAsRollbackAnchor,
+  childEffectMode,
+  countAuthorizedLiveInvocation,
   countPinnedSteps,
   countSessionSteps,
+  fenceGenerationInvocations,
+  fenceInvocationSubtree,
+  fenceStepInvocations,
   markStepAborting,
   nextRollbackAnchor,
   removeStep,
+  type EffectMode,
   type GenRecord,
   type InFlightStep,
+  type InvocationRecord,
   type SwapPhase,
 } from "../kernel/keel.ts";
 import {
@@ -89,6 +98,8 @@ export interface VesselOptions {
   bootTimeoutMs?: number;
   /** Grace period (ms) for cooperative Worker cleanup after abort/timeout before forced settlement (default 300ms). */
   abortGraceMs?: number;
+  /** Keep settled InvocationRecords in memory for spec-level MBT state projection (default false: O(active) memory). */
+  retainInvocationHistory?: boolean;
 }
 
 interface QueuedSessionTurn {
@@ -159,7 +170,10 @@ export class Vessel {
   private rollbackGenId = -1;
   private swap: SwapPhase = { tag: "idle" };
   private steps: InFlightStep[] = [];
+  private invs: InvocationRecord[] = [];
   private nextStepId = 1;
+  private nextInvokeId = 1;
+  private stepRootInvokeId = new Map<number, number>();
   private isShutDown = false;
 
   private activeInvocations = new Map<number, ActiveInvocation<unknown>>();
@@ -170,6 +184,7 @@ export class Vessel {
   private readonly shadowTimeoutMs: number;
   private readonly bootTimeoutMs: number;
   private readonly abortGraceMs: number;
+  private readonly retainInvocationHistory: boolean;
 
   constructor(bootstrapBlueprint: GenerationBlueprint, options: VesselOptions = {}) {
     this.log = new DurableVoyageLog(options.logPath);
@@ -179,9 +194,17 @@ export class Vessel {
     this.shadowTimeoutMs = options.shadowTimeoutMs ?? 1500;
     this.bootTimeoutMs = options.bootTimeoutMs ?? 5000;
     this.abortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
+    this.retainInvocationHistory = options.retainInvocationHistory ?? false;
     this.workers = new WorkerThreadRuntime(
       (ctx, req) => this.handleCapCall(ctx, req),
-      { abortGraceMs: this.abortGraceMs },
+      {
+        abortGraceMs: this.abortGraceMs,
+        lifecycle: {
+          onRegisterInvocation: (p) => this.registerInvocationRecord(p),
+          onFenceTree: (id) => this.fenceInvocationTreeRecords(id),
+          onSettleInvocation: (id) => this.settleInvocationRecord(id),
+        },
+      },
     );
 
     const mods = toModuleSpecs(bootstrapBlueprint);
@@ -257,6 +280,109 @@ export class Vessel {
     return this.nextStepId;
   }
 
+  getNextInvokeId(): number {
+    return this.nextInvokeId;
+  }
+
+  getInvocations(): InvocationRecord[] {
+    return this.invs.map(iv => ({ ...iv, ancestors: new Set(iv.ancestors) }));
+  }
+
+  getStepRootInvokeId(stepId: number): number | undefined {
+    return this.stepRootInvokeId.get(stepId);
+  }
+
+  // --- Verified Invocation-Tree Control Plane (1-to-1 with keel.ts & specs/effects.qnt) ---
+
+  private registerInvocationRecord(params: {
+    genId: number;
+    parentInvokeId?: number;
+    stepId?: number;
+    explicitInvokeId?: number;
+    isShadowSlot: boolean;
+  }): { ok: true; invokeId: number; mode: EffectMode } | { ok: false; error: string } {
+    const gen = this.gens.get(params.genId);
+    if (!gen || gen.reclaiming || gen.terminated) {
+      return { ok: false, error: `Generation ${params.genId} is not live` };
+    }
+
+    if (params.explicitInvokeId !== undefined) {
+      const existing = this.invs.find(iv => iv.invokeId === params.explicitInvokeId);
+      if (!existing || !existing.active || existing.fenced || existing.genId !== params.genId) {
+        return {
+          ok: false,
+          error: `Invocation ${params.explicitInvokeId} is already fenced/inactive`,
+        };
+      }
+      return { ok: true, invokeId: existing.invokeId, mode: existing.mode };
+    }
+
+    if (params.parentInvokeId !== undefined) {
+      const parent = this.invs.find(iv => iv.invokeId === params.parentInvokeId);
+      if (!parent || !canSpawnChildInvocation(parent, gen, this.steps)) {
+        return {
+          ok: false,
+          error: "Parent invocation is not authorized to spawn child invocation",
+        };
+      }
+      const mode = childEffectMode(parent.mode, gen.committed);
+      const invokeId = this.nextInvokeId++;
+      const ancestors = new Set(parent.ancestors);
+      ancestors.add(invokeId);
+      const rec: InvocationRecord = {
+        invokeId,
+        parentId: parent.invokeId,
+        stepId: parent.stepId,
+        genId: params.genId,
+        mode,
+        ancestors,
+        active: true,
+        fenced: false,
+      };
+      this.invs = [...this.invs, rec];
+      return { ok: true, invokeId, mode };
+    }
+
+    const mode = childEffectMode(params.isShadowSlot ? "shadow" : "live", gen.committed);
+    const invokeId = this.nextInvokeId++;
+    const rec: InvocationRecord = {
+      invokeId,
+      parentId: -1,
+      stepId: params.stepId ?? -1,
+      genId: params.genId,
+      mode,
+      ancestors: new Set([invokeId]),
+      active: true,
+      fenced: false,
+    };
+    this.invs = [...this.invs, rec];
+    return { ok: true, invokeId, mode };
+  }
+
+  private fenceInvocationTreeRecords(rootId: number): void {
+    this.invs = this.invs.map(iv =>
+      iv.invokeId === rootId || iv.ancestors.has(rootId)
+        ? { ...iv, fenced: true }
+        : iv,
+    );
+  }
+
+  private settleInvocationRecord(rootId: number): void {
+    this.invs = fenceInvocationSubtree(this.invs, rootId);
+    if (!this.retainInvocationHistory) {
+      this.invs = this.invs.filter(iv => iv.active);
+    }
+  }
+
+  /** Check whether `invokeId` is currently authorized to perform a live host effect via verified `canApplyLiveEffect`. */
+  canInvocationApplyLiveEffect(invokeId: number): boolean {
+    const inv = this.invs.find(iv => iv.invokeId === invokeId);
+    if (!inv) return false;
+    const gen = this.gens.get(inv.genId);
+    if (!gen) return false;
+    return canApplyLiveEffect(inv, gen, this.steps);
+  }
+
   /** Introspect all live open protocols in `genId` (defaults to active generation). */
   introspectProtocols(genId = this.activeGenId): ProtocolIntrospection[] {
     const bp = this.blueprints.get(genId);
@@ -295,12 +421,14 @@ export class Vessel {
   stageGeneration(params: {
     proposerCaps: Set<string>;
     baseGenId?: number;
+    originInvokeId?: number;
     requestedCapsUnion?: Set<string>;
     blueprint?: GenerationBlueprint;
     wellFormedOverride?: boolean;
     allowRootProposer?: boolean;
   }): number {
     const baseGenId = params.baseGenId ?? this.activeGenId;
+    const originInvokeId = params.originInvokeId ?? -1;
     const proposerAllowed = params.proposerCaps.has(PROPOSE_CAP);
     let wellFormed: boolean;
     let capsSafe: boolean;
@@ -328,13 +456,16 @@ export class Vessel {
         this.swap,
         baseGenId,
         this.activeGenId,
+        originInvokeId,
+        this.invs,
+        this.steps,
         proposerAllowed,
         wellFormed,
         capsSafe,
       )
     ) {
       throw new KeelBoundaryError(
-        `stageGeneration rejected: swap=${this.swap.tag}, baseGenId=${baseGenId}, activeGenId=${this.activeGenId}, proposerAllowed=${proposerAllowed}, wellFormed=${wellFormed}, capsSafe=${capsSafe}`,
+        `stageGeneration rejected: swap=${this.swap.tag}, baseGenId=${baseGenId}, activeGenId=${this.activeGenId}, originInvokeId=${originInvokeId}, proposerAllowed=${proposerAllowed}, wellFormed=${wellFormed}, capsSafe=${capsSafe}`,
       );
     }
 
@@ -353,17 +484,17 @@ export class Vessel {
     if (params.blueprint) {
       this.blueprints.set(genId, structuredClone(params.blueprint));
     }
-    this.swap = { tag: "staged", candidateId: genId };
+    this.swap = { tag: "staged", candidateId: genId, originInvokeId };
     this.log.append("gen_staged", { genId });
     return genId;
   }
 
   /** Transition 2: Enter shadow replay / verification phase for staged candidate. */
   beginShadow(candidateId: number): void {
-    if (!canBeginShadow(this.swap, candidateId)) {
+    if (!canBeginShadow(this.swap, candidateId) || this.swap.tag !== "staged") {
       throw new KeelBoundaryError(`beginShadow rejected for candidate ${candidateId}`);
     }
-    this.swap = { tag: "shadow", candidateId };
+    this.swap = { tag: "shadow", candidateId, originInvokeId: this.swap.originInvokeId };
     this.shadowCells.set(candidateId, this.log.cloneCellsForShadow());
   }
 
@@ -383,9 +514,11 @@ export class Vessel {
   /** Transition 4: Atomically commit the shadow-verified candidate (starts 2-version RCU coexistence). */
   commitGeneration(candidateId: number): void {
     const cand = this.gens.get(candidateId);
-    if (!cand || !canCommitGeneration(this.swap, cand)) {
+    if (!cand || !canCommitGeneration(this.swap, cand, this.invs, this.steps)) {
       throw new KeelBoundaryError(`commitGeneration rejected for candidate ${candidateId}`);
     }
+    // Fence all shadow invocations on `candidateId` via verified kernel predicate before promotion.
+    this.invs = fenceGenerationInvocations(this.invs, candidateId);
     if (this.useWorkers && this.workers.isAlive(candidateId)) {
       this.workers.promoteToLive(candidateId);
     }
@@ -404,6 +537,10 @@ export class Vessel {
       throw new KeelBoundaryError("abortSwap rejected: swap is already idle");
     }
     const candId = this.swap.candidateId;
+    this.invs = fenceGenerationInvocations(this.invs, candId);
+    if (this.useWorkers) {
+      this.workers.cancelGenerationInvocations(candId, "Swap aborted");
+    }
     this.shadowCells.delete(candId);
     this.swap = { tag: "idle" };
     this.log.append("gen_aborted", { genId: candId });
@@ -451,23 +588,44 @@ export class Vessel {
       genId: this.activeGenId,
       status: "running",
     };
+    const rootInvokeId = this.nextInvokeId++;
+    const rootInv: InvocationRecord = {
+      invokeId: rootInvokeId,
+      parentId: -1,
+      stepId: step.stepId,
+      genId: step.genId,
+      mode: "live",
+      ancestors: new Set([rootInvokeId]),
+      active: true,
+      fenced: false,
+    };
     this.steps = [...this.steps, step];
+    this.invs = [...this.invs, rootInv];
+    this.stepRootInvokeId.set(step.stepId, rootInvokeId);
     this.log.append("step_started", { genId: step.genId, sessionId, detail: { stepId: step.stepId } });
     return step;
   }
 
-  /** Transition 8: Mark an in-flight step as aborting and propagate cooperative AbortSignal. */
+  /** Transition 8: Mark an in-flight step as aborting, fence its invocations, and propagate cooperative AbortSignal. */
   abortStep(stepId: number): void {
     const exists = this.steps.find(s => s.stepId === stepId && s.status === "running");
     if (!exists) {
       throw new KeelBoundaryError(`abortStep rejected: step ${stepId} is not running`);
     }
     this.steps = markStepAborting(this.steps, stepId);
+    this.invs = fenceStepInvocations(this.invs, stepId);
     const inv = this.activeInvocations.get(stepId);
-    if (inv) inv.abort();
+    if (inv) {
+      inv.abort();
+    } else if (this.useWorkers) {
+      const rootInvokeId = this.stepRootInvokeId.get(stepId);
+      if (rootInvokeId !== undefined) {
+        this.workers.cancelInvocationTree(rootInvokeId, "Step aborted");
+      }
+    }
   }
 
-  /** Transition 9: Finish an in-flight step, releasing its RCU generation pin and waking queued session turns. */
+  /** Transition 9: Finish an in-flight step, fencing its invocation subtree, releasing its pin, and waking queued turns. */
   finishStep(stepId: number): void {
     const exists = this.steps.find(s => s.stepId === stepId);
     if (!exists) {
@@ -475,6 +633,14 @@ export class Vessel {
     }
     this.activeInvocations.delete(stepId);
     this.steps = removeStep(this.steps, stepId);
+    const rootInvokeId = this.stepRootInvokeId.get(stepId);
+    this.stepRootInvokeId.delete(stepId);
+    if (rootInvokeId !== undefined) {
+      this.settleInvocationRecord(rootInvokeId);
+      if (this.useWorkers) {
+        this.workers.cancelInvocationTree(rootInvokeId, "Step finished");
+      }
+    }
     this.log.append("step_finished", {
       genId: exists.genId,
       sessionId: exists.sessionId,
@@ -607,12 +773,15 @@ export class Vessel {
       handle.genId = realStep.genId;
       handle.status = realStep.status;
 
+      const rootInvokeId = this.stepRootInvokeId.get(realStep.stepId);
       const inv = this.workers.invoke<T>(realStep.genId, {
         moduleId: target.moduleId,
         exportName: target.exportName,
         payload,
         sessionId,
         timeoutMs,
+        stepId: realStep.stepId,
+        explicitInvokeId: rootInvokeId,
       });
       this.activeInvocations.set(realStep.stepId, inv as ActiveInvocation<unknown>);
 
@@ -813,11 +982,17 @@ export class Vessel {
     proposerCaps: Set<string>;
     blueprint: GenerationBlueprint;
     baseGenId?: number;
+    originInvokeId?: number;
     shadowTest?: (vessel: Vessel, candidateGenId: number) => Promise<{ ok: boolean; error?: string }>;
     shadowCheck?: ShadowCheckSpec;
     abortSignal?: AbortSignal;
   }): Promise<EvolutionOutcome> {
-    if (params.abortSignal?.aborted) {
+    const originInvokeId = params.originInvokeId ?? -1;
+    const isOriginAborted = () =>
+      Boolean(params.abortSignal?.aborted) ||
+      (originInvokeId >= 0 && countAuthorizedLiveInvocation(this.invs, this.steps, originInvokeId) === 0);
+
+    if (isOriginAborted()) {
       return {
         ok: false,
         stage: "aborted",
@@ -861,12 +1036,13 @@ export class Vessel {
       candId = this.stageGeneration({
         proposerCaps: params.proposerCaps,
         baseGenId,
+        originInvokeId,
         blueprint: params.blueprint,
       });
     } catch (err) {
       return {
         ok: false,
-        stage: "rejected_wellformed",
+        stage: isOriginAborted() ? "aborted" : "rejected_wellformed",
         reason: err instanceof Error ? err.message : String(err),
       };
     }
@@ -984,14 +1160,14 @@ export class Vessel {
         shadowReport = checkRes.report;
       }
 
-      // Final synchronous abort check right before committing.
-      if (params.abortSignal?.aborted) return await abortedOutcome("before commit");
+      // Final synchronous abort & kernel-authorization check right before committing.
+      if (isOriginAborted()) return await abortedOutcome("before commit");
 
       this.markShadowPassed(candId);
       this.commitGeneration(candId);
     } catch (err) {
       await cleanupCandidate();
-      if (params.abortSignal?.aborted) {
+      if (isOriginAborted()) {
         return {
           ok: false,
           genId: candId,
@@ -1031,11 +1207,19 @@ export class Vessel {
     req: HostCapCall,
   ): Promise<HostCapReply> {
     const { genId, isShadow, invokeId, signal } = ctx;
-    if (signal.aborted || this.workers.isInvocationFenced(invokeId)) {
+    const invRec = this.invs.find(iv => iv.invokeId === invokeId);
+    if (
+      signal.aborted ||
+      this.workers.isInvocationFenced(invokeId) ||
+      !invRec ||
+      !invRec.active ||
+      invRec.fenced
+    ) {
       return { callId: req.callId, ok: false, error: "Capability denied: invocation is aborted/fenced" };
     }
+    const genRec = this.gens.get(genId);
     const bp = this.blueprints.get(genId);
-    if (!bp) return { callId: req.callId, ok: false, error: `Unknown generation ${genId}` };
+    if (!bp || !genRec) return { callId: req.callId, ok: false, error: `Unknown generation ${genId}` };
     const mod = bp.modules.find(m => m.id === req.moduleId);
     if (!mod) return { callId: req.callId, ok: false, error: `Unknown module ${req.moduleId}` };
     const callerCaps = new Set(mod.caps);
@@ -1075,6 +1259,13 @@ export class Vessel {
             map.set(`${sessionId}:${cellName}`, structuredClone(req.args.value));
             return { callId: req.callId, ok: true, value: true };
           }
+          if (!canApplyLiveEffect(invRec, genRec, this.steps)) {
+            return {
+              callId: req.callId,
+              ok: false,
+              error: "Live effect denied by kernel guard (canApplyLiveEffect)",
+            };
+          }
           this.log.writeCell(sessionId, cellName, req.args.value, genId);
           return { callId: req.callId, ok: true, value: true };
         }
@@ -1091,6 +1282,13 @@ export class Vessel {
           if (denied) return { callId: req.callId, ok: false, error: denied };
           if (isShadow) {
             return { callId: req.callId, ok: false, error: "External writes blocked in shadow mode" };
+          }
+          if (!canApplyLiveEffect(invRec, genRec, this.steps)) {
+            return {
+              callId: req.callId,
+              ok: false,
+              error: "Live effect denied by kernel guard (canApplyLiveEffect)",
+            };
           }
           this.notes.set(String(req.args.path), String(req.args.content));
           return { callId: req.callId, ok: true, value: true };
@@ -1148,11 +1346,12 @@ export class Vessel {
           }
           const blueprint = req.args.blueprint as GenerationBlueprint;
           const shadowCheck = req.args.shadowCheck as ShadowCheckSpec | undefined;
-          // Bind proposal to the authenticated proposing Worker's `genId` AND pass its host
-          // AbortSignal so an already-started proposal aborted during shadow can never commit.
+          // Bind proposal to the authenticated proposing Worker's `genId` AND `invokeId`,
+          // plus its host AbortSignal so an aborted/raced proposal can never commit.
           const outcome = await this.proposeAndEvolve({
             proposerCaps: callerCaps,
             baseGenId: genId,
+            originInvokeId: invokeId,
             blueprint,
             shadowCheck,
             abortSignal: signal,

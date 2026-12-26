@@ -56,7 +56,7 @@ module keel_bug_escalation {
       }),
       nextGenId' = nextGenId + 1,
       activeGenId' = activeGenId,
-      swap' = Staged({ candidateId: nextGenId }),
+      swap' = Staged({ candidateId: nextGenId, originInvokeId: -1 }),
     }
   }
 
@@ -67,7 +67,7 @@ module keel_bug_escalation {
       gens' = gens,
       nextGenId' = nextGenId,
       activeGenId' = activeGenId,
-      swap' = Shadow({ candidateId: cid }),
+      swap' = Shadow({ candidateId: cid, originInvokeId: -1 }),
     }
   }
 

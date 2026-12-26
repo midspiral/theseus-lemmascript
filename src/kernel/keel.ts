@@ -4,7 +4,12 @@
  * Ship-of-Theseus microkernel ("keel"):
  * Generational swap lifecycle, monotone capability admission,
  * unbrickable rollback anchor, split-phase async RCU reclamation,
- * and same-session step exclusion.
+ * same-session step exclusion, and invocation-tree effect authorization.
+ *
+ * Unifying principle:
+ *   Every host effect (live cell/note mutation or asynchronous generation commit)
+ *   must belong to a still-authorized, non-shadow, non-fenced computation —
+ *   including at the exact instant an asynchronous effect commits.
  *
  * Verified unbounded in LemmaScript (Dafny) and lowered directly into
  * `src/kernel/keel.contracts.qnt` by `lemmascript-quint`.
@@ -12,10 +17,12 @@
 
 export type SwapPhase =
   | { tag: "idle" }
-  | { tag: "staged"; candidateId: number }
-  | { tag: "shadow"; candidateId: number };
+  | { tag: "staged"; candidateId: number; originInvokeId: number }
+  | { tag: "shadow"; candidateId: number; originInvokeId: number };
 
 export type StepStatus = "running" | "aborting";
+
+export type EffectMode = "live" | "shadow";
 
 export interface InFlightStep {
   stepId: number;
@@ -37,6 +44,25 @@ export interface GenRecord {
   terminated: boolean;
 }
 
+/**
+ * Control-plane record of an active or historical Worker invocation.
+ * `ancestors` stores the closed ancestor set (`{invokeId}` for roots; `parent.ancestors ∪ {invokeId}`
+ * for children), making subtree fencing an exact O(1) per-record predicate for arbitrary tree depths.
+ */
+export interface InvocationRecord {
+  invokeId: number;
+  /** Parent invocation ID, or -1 for root step invocations and host shadow probes. */
+  parentId: number;
+  /** Owning step ID, or -1 for host-initiated shadow probes / admin calls. */
+  stepId: number;
+  genId: number;
+  /** Frozen at invocation creation time; children of shadow invocations are always `"shadow"`. */
+  mode: EffectMode;
+  ancestors: Set<number>;
+  active: boolean;
+  fenced: boolean;
+}
+
 /** Count in-flight steps currently pinned to `genId`. */
 export function countPinnedSteps(steps: InFlightStep[], genId: number): number {
   //@ verify
@@ -55,6 +81,17 @@ export function countSessionSteps(steps: InFlightStep[], sessionId: number): num
   //@ ensures (\result === 0) <==> forall(i, 0 <= i && i < steps.length ==> steps[i].sessionId !== sessionId)
   if (steps.length === 0) return 0;
   return (steps[0].sessionId === sessionId ? 1 : 0) + countSessionSteps(steps.slice(1), sessionId);
+}
+
+/** Count in-flight steps matching `stepId` that are still `"running"` (not aborting or finished). */
+export function countRunningStep(steps: InFlightStep[], stepId: number): number {
+  //@ verify
+  //@ ensures \result >= 0
+  //@ ensures \result <= steps.length
+  //@ ensures (\result === 0) <==> forall(i, 0 <= i && i < steps.length ==> (steps[i].stepId !== stepId || steps[i].status !== "running"))
+  if (steps.length === 0) return 0;
+  const hit = steps[0].stepId === stepId && steps[0].status === "running";
+  return (hit ? 1 : 0) + countRunningStep(steps.slice(1), stepId);
 }
 
 /** Mark the step matching `stepId` as aborting without altering step pinning or identities. */
@@ -85,6 +122,157 @@ export function removeStep(steps: InFlightStep[], stepId: number): InFlightStep[
   if (h.stepId === stepId) return rest;
   return [h, ...rest];
 }
+
+// --- Invocation-Tree Lifecycle & Effect Authorization ---
+
+/**
+ * Compute frozen effect mode for a child invocation:
+ * Monotone shadow discipline — a `"shadow"` parent or an uncommitted generation ALWAYS yields `"shadow"`.
+ */
+export function childEffectMode(parentMode: EffectMode, genCommitted: boolean): EffectMode {
+  //@ verify
+  //@ ensures \result === ((parentMode === "shadow" || !genCommitted) ? "shadow" : "live")
+  //@ ensures parentMode === "shadow" ==> \result === "shadow"
+  //@ ensures !genCommitted ==> \result === "shadow"
+  if (parentMode === "shadow" || !genCommitted) return "shadow";
+  return "live";
+}
+
+/**
+ * Guard for spawning a nested child invocation under `parent` inside `gen`.
+ * Parent must be active, unfenced, on `gen`, with a still-running step (if step-owned),
+ * and `gen` must not be reclaiming or terminated.
+ */
+export function canSpawnChildInvocation(
+  parent: InvocationRecord,
+  gen: GenRecord,
+  steps: InFlightStep[],
+): boolean {
+  //@ verify
+  //@ ensures \result === (parent.active && !parent.fenced && parent.genId === gen.genId && !gen.reclaiming && !gen.terminated && (parent.stepId < 0 || countRunningStep(steps, parent.stepId) > 0))
+  return (
+    parent.active &&
+    !parent.fenced &&
+    parent.genId === gen.genId &&
+    !gen.reclaiming &&
+    !gen.terminated &&
+    (parent.stepId < 0 || countRunningStep(steps, parent.stepId) > 0)
+  );
+}
+
+/**
+ * Structured-concurrency subtree fencing (used on settlement, explicit abort, and timeout):
+ * Marks `rootId` inactive and fences `rootId` plus EVERY descendant whose `ancestors` contains `rootId`.
+ */
+export function fenceInvocationSubtree(
+  invs: InvocationRecord[],
+  rootId: number,
+): InvocationRecord[] {
+  //@ verify
+  //@ ensures \result.length === invs.length
+  //@ ensures forall(i, 0 <= i && i < invs.length ==> \result[i].invokeId === invs[i].invokeId && \result[i].parentId === invs[i].parentId && \result[i].stepId === invs[i].stepId && \result[i].genId === invs[i].genId && \result[i].mode === invs[i].mode && \result[i].ancestors === invs[i].ancestors)
+  //@ ensures forall(i, 0 <= i && i < invs.length ==> \result[i].fenced === (invs[i].fenced || invs[i].ancestors.has(rootId) || invs[i].invokeId === rootId))
+  //@ ensures forall(i, 0 <= i && i < invs.length ==> \result[i].active === (invs[i].invokeId === rootId ? false : invs[i].active))
+  if (invs.length === 0) return [];
+  const h = invs[0];
+  const rest = fenceInvocationSubtree(invs.slice(1), rootId);
+  if (h.ancestors.has(rootId) || h.invokeId === rootId) {
+    return [
+      {
+        ...h,
+        active: h.invokeId === rootId ? false : h.active,
+        fenced: true,
+      },
+      ...rest,
+    ];
+  }
+  return [h, ...rest];
+}
+
+/** Fence every invocation belonging to `stepId` (called synchronously on `abortStep` / `finishStep`). */
+export function fenceStepInvocations(
+  invs: InvocationRecord[],
+  stepId: number,
+): InvocationRecord[] {
+  //@ verify
+  //@ ensures \result.length === invs.length
+  //@ ensures forall(i, 0 <= i && i < invs.length ==> \result[i].invokeId === invs[i].invokeId && \result[i].parentId === invs[i].parentId && \result[i].stepId === invs[i].stepId && \result[i].genId === invs[i].genId && \result[i].mode === invs[i].mode && \result[i].ancestors === invs[i].ancestors && \result[i].active === invs[i].active)
+  //@ ensures forall(i, 0 <= i && i < invs.length ==> \result[i].fenced === (invs[i].fenced || invs[i].stepId === stepId))
+  if (invs.length === 0) return [];
+  const h = invs[0];
+  const rest = fenceStepInvocations(invs.slice(1), stepId);
+  if (h.stepId === stepId) {
+    return [{ ...h, fenced: true }, ...rest];
+  }
+  return [h, ...rest];
+}
+
+/** Fence every invocation running on `genId` (called after shadow verifiers and before promotion to live). */
+export function fenceGenerationInvocations(
+  invs: InvocationRecord[],
+  genId: number,
+): InvocationRecord[] {
+  //@ verify
+  //@ ensures \result.length === invs.length
+  //@ ensures forall(i, 0 <= i && i < invs.length ==> \result[i].invokeId === invs[i].invokeId && \result[i].parentId === invs[i].parentId && \result[i].stepId === invs[i].stepId && \result[i].genId === invs[i].genId && \result[i].mode === invs[i].mode && \result[i].ancestors === invs[i].ancestors && \result[i].active === invs[i].active)
+  //@ ensures forall(i, 0 <= i && i < invs.length ==> \result[i].fenced === (invs[i].fenced || invs[i].genId === genId))
+  if (invs.length === 0) return [];
+  const h = invs[0];
+  const rest = fenceGenerationInvocations(invs.slice(1), genId);
+  if (h.genId === genId) {
+    return [{ ...h, fenced: true }, ...rest];
+  }
+  return [h, ...rest];
+}
+
+/** Count currently authorized live invocations matching `invokeId` (active, unfenced, live, running step). */
+export function countAuthorizedLiveInvocation(
+  invs: InvocationRecord[],
+  steps: InFlightStep[],
+  invokeId: number,
+): number {
+  //@ verify
+  //@ ensures \result >= 0
+  //@ ensures \result <= invs.length
+  //@ ensures (\result === 0) <==> forall(i, 0 <= i && i < invs.length ==> (invs[i].invokeId !== invokeId || !invs[i].active || invs[i].fenced || invs[i].mode !== "live" || (invs[i].stepId >= 0 && countRunningStep(steps, invs[i].stepId) === 0)))
+  if (invs.length === 0) return 0;
+  const h = invs[0];
+  const ok =
+    h.invokeId === invokeId &&
+    h.active &&
+    !h.fenced &&
+    h.mode === "live" &&
+    (h.stepId < 0 || countRunningStep(steps, h.stepId) > 0);
+  return (ok ? 1 : 0) + countAuthorizedLiveInvocation(invs.slice(1), steps, invokeId);
+}
+
+/**
+ * Unifying Effect-Authorization Guard for live host mutations (`cell.set`, `note.write`):
+ * Every live host effect must belong to an active, unfenced, `"live"` invocation on a committed,
+ * live, sound generation whose owning step (if any) is still `"running"`.
+ */
+export function canApplyLiveEffect(
+  inv: InvocationRecord,
+  gen: GenRecord,
+  steps: InFlightStep[],
+): boolean {
+  //@ verify
+  //@ ensures \result === (inv.active && !inv.fenced && inv.mode === "live" && inv.genId === gen.genId && gen.committed && !gen.reclaiming && !gen.terminated && gen.wellFormed && gen.capsSafe && (inv.stepId < 0 || countRunningStep(steps, inv.stepId) > 0))
+  return (
+    inv.active &&
+    !inv.fenced &&
+    inv.mode === "live" &&
+    inv.genId === gen.genId &&
+    gen.committed &&
+    !gen.reclaiming &&
+    !gen.terminated &&
+    gen.wellFormed &&
+    gen.capsSafe &&
+    (inv.stepId < 0 || countRunningStep(steps, inv.stepId) > 0)
+  );
+}
+
+// --- Capability Admission, Swap Lifecycle, Rollback & RCU Reclamation ---
 
 /**
  * Monotone capability non-escalation check for non-root self-modification proposals:
@@ -117,22 +305,29 @@ export function canAuthorize(callerCaps: Set<string>, requiredCap: string): bool
 
 /**
  * Admission guard for staging a new candidate generation.
- * Rejects stale proposals (`baseGenId !== activeGenId`) so an in-flight turn pinned
- * to an older generation (e.g. before a rollback) cannot resurrect rolled-back state.
+ * Enforces:
+ *  - idle swap phase,
+ *  - base generation freshness (`baseGenId === activeGenId`, blocking stale proposals after rollback),
+ *  - origin computation authorization (`originInvokeId < 0` for host, or still-authorized live invocation),
+ *  - proposer capability, static well-formedness, and capability safety.
  */
 export function canStageGeneration(
   swap: SwapPhase,
   baseGenId: number,
   activeGenId: number,
+  originInvokeId: number,
+  invs: InvocationRecord[],
+  steps: InFlightStep[],
   proposerAllowed: boolean,
   wellFormed: boolean,
   capsSafe: boolean,
 ): boolean {
   //@ verify
-  //@ ensures \result === (swap.tag === "idle" && baseGenId === activeGenId && proposerAllowed && wellFormed && capsSafe)
+  //@ ensures \result === (swap.tag === "idle" && baseGenId === activeGenId && (originInvokeId < 0 || countAuthorizedLiveInvocation(invs, steps, originInvokeId) > 0) && proposerAllowed && wellFormed && capsSafe)
   return (
     swap.tag === "idle" &&
     baseGenId === activeGenId &&
+    (originInvokeId < 0 || countAuthorizedLiveInvocation(invs, steps, originInvokeId) > 0) &&
     proposerAllowed &&
     wellFormed &&
     capsSafe
@@ -148,15 +343,22 @@ export function canBeginShadow(swap: SwapPhase, candidateId: number): boolean {
 
 /**
  * Admission guard for atomically flipping the active generation to `candidate`.
- * Requires shadow verification to have passed, static well-formedness and
- * capability safety to hold, and `candidate` to be fresh (uncommitted, not reclaiming, not terminated).
+ * Crucially re-verifies origin computation authorization at commit time (`swap.originInvokeId < 0`
+ * or `countAuthorizedLiveInvocation(invs, steps, swap.originInvokeId) > 0`), closing the
+ * aborted-turn / raced-`evolve.propose` commit gap as a kernel invariant.
  */
-export function canCommitGeneration(swap: SwapPhase, candidate: GenRecord): boolean {
+export function canCommitGeneration(
+  swap: SwapPhase,
+  candidate: GenRecord,
+  invs: InvocationRecord[],
+  steps: InFlightStep[],
+): boolean {
   //@ verify
-  //@ ensures \result === (swap.tag === "shadow" && swap.candidateId === candidate.genId && candidate.wellFormed && candidate.capsSafe && candidate.shadowPassed && !candidate.committed && !candidate.reclaiming && !candidate.terminated)
+  //@ ensures \result === (swap.tag === "shadow" && swap.candidateId === candidate.genId && (swap.originInvokeId < 0 || countAuthorizedLiveInvocation(invs, steps, swap.originInvokeId) > 0) && candidate.wellFormed && candidate.capsSafe && candidate.shadowPassed && !candidate.committed && !candidate.reclaiming && !candidate.terminated)
   return (
     swap.tag === "shadow" &&
     swap.candidateId === candidate.genId &&
+    (swap.originInvokeId < 0 || countAuthorizedLiveInvocation(invs, steps, swap.originInvokeId) > 0) &&
     candidate.wellFormed &&
     candidate.capsSafe &&
     candidate.shadowPassed &&

@@ -50,7 +50,7 @@ module keel_bug_stale_proposal {
       nextGenId' = nextGenId + 1,
       activeGenId' = activeGenId,
       rollbackGenId' = rollbackGenId,
-      swap' = Shadow({ candidateId: nextGenId }),
+      swap' = Shadow({ candidateId: nextGenId, originInvokeId: -1 }),
     }
   }
 

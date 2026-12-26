@@ -1,7 +1,8 @@
 // Multi-actor concurrent protocol specification for Theseus ("keel").
 // Imports verified contracts directly from `src/kernel/keel.ts` via `keel.contracts.qnt`.
-// Explicitly models split-phase asynchronous Worker reclamation (`beginTerminateGeneration`
-// followed arbitrarily later by `completeTerminateGeneration`) and same-session exclusion.
+// Models split-phase asynchronous Worker reclamation (`beginTerminateGeneration` /
+// `completeTerminateGeneration`), same-session exclusion, stale-proposal rejection,
+// AND origin-invocation authorization across asynchronous shadow verification.
 module keel {
   import keel_contracts.* from "../src/kernel/keel.contracts"
 
@@ -29,10 +30,12 @@ module keel {
   var rollbackGenId: int
   var swap: SwapPhase
   var steps: List[InFlightStep]
+  var invs: List[InvocationRecord]
   var nextStepId: int
   var logLen: int
 
-  // Ghost safety-oracle flag (always false under sound contracts; tripped by contract mutations / bugs)
+  // Ghost safety-oracle flags (always true/false under sound contracts; tripped by contract mutations / bugs)
+  var lastCommitOriginOk: bool
   var badTransition: bool
 
   pure def bootstrapGen: GenRecord = {
@@ -49,6 +52,18 @@ module keel {
   pure def removeStepList(xs: List[InFlightStep], sid: int): List[InFlightStep] =
     xs.foldl([], (acc, s) => if (s.stepId == sid) acc else acc.append(s))
 
+  pure def isOriginAuthorized(allInvs: List[InvocationRecord], allSteps: List[InFlightStep], originId: int): bool =
+    (originId < 0) or allInvs.indices().exists(i =>
+      val iv = allInvs[i]
+      (iv.invokeId == originId) and
+      iv.active and
+      not(iv.fenced) and
+      (iv.mode == "live") and
+      ((iv.stepId < 0) or allSteps.indices().exists(j =>
+        (allSteps[j].stepId == iv.stepId) and (allSteps[j].status == "running")
+      ))
+    )
+
   action init: bool = all {
     gens' = Map(0 -> bootstrapGen),
     nextGenId' = 1,
@@ -56,26 +71,41 @@ module keel {
     rollbackGenId' = -1,
     swap' = Idle,
     steps' = [],
+    invs' = [],
     nextStepId' = 1,
     logLen' = 0,
+    lastCommitOriginOk' = true,
     badTransition' = false,
   }
 
-  // 1. Stage a new candidate generation (with nondeterministic baseGenId, proposer caps, requested caps, wellFormedness)
+  // 1. Stage a new candidate generation (either host-initiated `originInvokeId = -1` or
+  //    invocation-initiated `originInvokeId >= 1`), with nondeterministic baseGenId, caps, wellFormedness.
   action stageGeneration: bool = {
-    nondet baseGenId = gens.keys().oneOf()
+    nondet originInvokeId = Set(-1).union(1.to(MAX_STEPS)).oneOf()
+    val matchingInvs = invs.select(iv => iv.invokeId == originInvokeId)
+    val originGenId = if (matchingInvs.length() > 0) matchingInvs[0].genId else activeGenId
+    nondet hostBaseGenId = gens.keys().oneOf()
+    val baseGenId = if (originInvokeId < 0) hostBaseGenId else originGenId
     nondet proposerCaps = PROPOSER_PROFILES.oneOf()
     nondet requestedCaps = REQUESTED_PROFILES.oneOf()
     nondet wellFormed = Set(true, false).oneOf()
     nondet capsSafe = canProposeCaps_valid(proposerCaps, requestedCaps, PROPOSE_CAP, ROOT_CAP).oneOf()
     val proposerAllowed = PROPOSE_CAP.in(proposerCaps)
-    nondet allowed = canStageGeneration_valid(swap, baseGenId, activeGenId, proposerAllowed, wellFormed, capsSafe).oneOf()
+    nondet allowed = canStageGeneration_valid(
+      swap, baseGenId, activeGenId, originInvokeId, invs, steps, proposerAllowed, wellFormed, capsSafe
+    ).oneOf()
     val expectedCapsSafe =
       PROPOSE_CAP.in(proposerCaps) and
       not(ROOT_CAP.in(requestedCaps)) and
       requestedCaps.forall(c => c.in(proposerCaps))
+    val expectedOriginOk = isOriginAuthorized(invs, steps, originInvokeId)
     val trulySafe =
-      SwapPhase_is_idle(swap) and (baseGenId == activeGenId) and proposerAllowed and wellFormed and expectedCapsSafe
+      SwapPhase_is_idle(swap) and
+      (baseGenId == activeGenId) and
+      expectedOriginOk and
+      proposerAllowed and
+      wellFormed and
+      expectedCapsSafe
     all {
       nextGenId < MAX_GENS,
       allowed,
@@ -94,19 +124,22 @@ module keel {
         nextGenId' = nextGenId + 1,
         activeGenId' = activeGenId,
         rollbackGenId' = rollbackGenId,
-        swap' = Staged({ candidateId: nextGenId }),
+        swap' = Staged({ candidateId: nextGenId, originInvokeId: originInvokeId }),
         steps' = steps,
+        invs' = invs,
         nextStepId' = nextStepId,
         logLen' = logLen + 1,
-        badTransition' = badTransition or not(trulySafe),
+        lastCommitOriginOk' = lastCommitOriginOk,
+        badTransition' = (badTransition or not(trulySafe)),
       }
     }
   }
 
-  // 2. Begin shadow replay / verification on a staged generation
+  // 2. Begin shadow replay / verification on a staged generation (preserving `originInvokeId`)
   action beginShadow: bool = {
     nondet candId = gens.keys().oneOf()
     nondet allowed = canBeginShadow_valid(swap, candId).oneOf()
+    val originId = SwapPhase_originInvokeId(swap)
     val trulyAllowed = SwapPhase_is_staged(swap) and (SwapPhase_candidateId(swap) == candId)
     all {
       allowed,
@@ -114,11 +147,13 @@ module keel {
       nextGenId' = nextGenId,
       activeGenId' = activeGenId,
       rollbackGenId' = rollbackGenId,
-      swap' = Shadow({ candidateId: candId }),
+      swap' = Shadow({ candidateId: candId, originInvokeId: originId }),
       steps' = steps,
+      invs' = invs,
       nextStepId' = nextStepId,
       logLen' = logLen,
-      badTransition' = badTransition or not(trulyAllowed),
+      lastCommitOriginOk' = lastCommitOriginOk,
+      badTransition' = (badTransition or not(trulyAllowed)),
     }
   }
 
@@ -137,41 +172,51 @@ module keel {
       rollbackGenId' = rollbackGenId,
       swap' = swap,
       steps' = steps,
+      invs' = invs,
       nextStepId' = nextStepId,
       logLen' = logLen + 1,
+      lastCommitOriginOk' = lastCommitOriginOk,
       badTransition' = badTransition,
     }
   }
 
-  // 4. Atomically commit the shadow-verified candidate generation (2-version coexistence starts!)
+  // 4. Atomically commit the shadow-verified candidate generation ONLY IF its originating
+  //    invocation (when invocation-initiated) is STILL active, unfenced, live, on a running step!
   action commitGeneration: bool = {
     nondet candId = gens.keys().oneOf()
     val cand = gens.get(candId)
-    nondet allowed = canCommitGeneration_valid(swap, cand).oneOf()
+    nondet allowed = canCommitGeneration_valid(swap, cand, invs, steps).oneOf()
+    val originId = SwapPhase_originInvokeId(swap)
+    val originOk = isOriginAuthorized(invs, steps, originId)
     val trulyAllowed =
       SwapPhase_is_shadow(swap) and
       (SwapPhase_candidateId(swap) == cand.genId) and
+      originOk and
       cand.wellFormed and
       cand.capsSafe and
       cand.shadowPassed and
       not(cand.committed) and
       not(cand.reclaiming) and
       not(cand.terminated)
+    val nextInvs = fenceGenerationInvocations(invs, candId)
     all {
       allowed,
+      fenceGenerationInvocations_ensures(invs, candId, nextInvs),
       gens' = gens.put(candId, { ...cand, committed: true }),
       nextGenId' = nextGenId,
       activeGenId' = candId,
       rollbackGenId' = activeGenId,
       swap' = Idle,
       steps' = steps,
+      invs' = nextInvs,
       nextStepId' = nextStepId,
       logLen' = logLen + 1,
-      badTransition' = badTransition or not(trulyAllowed),
+      lastCommitOriginOk' = (lastCommitOriginOk and originOk),
+      badTransition' = (badTransition or not(trulyAllowed)),
     }
   }
 
-  // 5. Abort a staged or shadow swap (e.g. shadow failure / timeout / crash)
+  // 5. Abort a staged or shadow swap (e.g. shadow failure / timeout / crash / aborted origin)
   action abortSwap: bool = {
     nondet allowed = canAbortSwap_valid(swap).oneOf()
     val trulyAllowed = not(SwapPhase_is_idle(swap))
@@ -183,9 +228,11 @@ module keel {
       rollbackGenId' = rollbackGenId,
       swap' = Idle,
       steps' = steps,
+      invs' = invs,
       nextStepId' = nextStepId,
       logLen' = logLen + 1,
-      badTransition' = badTransition or not(trulyAllowed),
+      lastCommitOriginOk' = lastCommitOriginOk,
+      badTransition' = (badTransition or not(trulyAllowed)),
     }
   }
 
@@ -218,13 +265,15 @@ module keel {
       rollbackGenId' = nextRb,
       swap' = Idle,
       steps' = steps,
+      invs' = invs,
       nextStepId' = nextStepId,
       logLen' = logLen + 1,
-      badTransition' = badTransition or not(trulyAllowed),
+      lastCommitOriginOk' = lastCommitOriginOk,
+      badTransition' = (badTransition or not(trulyAllowed)),
     }
   }
 
-  // 7. Start an agent effect step pinned to `activeGenId` (enforces same-session exclusion across generations)
+  // 7. Start an agent effect step pinned to `activeGenId` and open its root live invocation.
   action startStep: bool = {
     nondet sessionId = SESSIONS.oneOf()
     val activeGen = gens.get(activeGenId)
@@ -245,6 +294,16 @@ module keel {
         genId: activeGenId,
         status: "running",
       }
+      val newInv: InvocationRecord = {
+        invokeId: nextStepId,
+        parentId: -1,
+        stepId: nextStepId,
+        genId: activeGenId,
+        mode: "live",
+        ancestors: Set(nextStepId),
+        active: true,
+        fenced: false,
+      }
       all {
         gens' = gens,
         nextGenId' = nextGenId,
@@ -252,50 +311,61 @@ module keel {
         rollbackGenId' = rollbackGenId,
         swap' = swap,
         steps' = steps.append(newStep),
+        invs' = invs.append(newInv),
         nextStepId' = nextStepId + 1,
         logLen' = logLen + 1,
-        badTransition' = badTransition or not(trulyAllowed),
+        lastCommitOriginOk' = lastCommitOriginOk,
+        badTransition' = (badTransition or not(trulyAllowed)),
       }
     }
   }
 
-  // 8. Cooperatively mark an in-flight step as aborting (uses verified markStepAborting fold)
+  // 8. Cooperatively mark an in-flight step as aborting AND fence its invocations immediately.
   action abortStep: bool = {
     nondet idx = steps.indices().oneOf()
     val target = steps[idx]
     val nextSteps = markStepAborting(steps, target.stepId)
+    val nextInvs = fenceStepInvocations(invs, target.stepId)
     all {
       steps.length() > 0,
       target.status == "running",
       markStepAborting_ensures(steps, target.stepId, nextSteps),
+      fenceStepInvocations_ensures(invs, target.stepId, nextInvs),
       gens' = gens,
       nextGenId' = nextGenId,
       activeGenId' = activeGenId,
       rollbackGenId' = rollbackGenId,
       swap' = swap,
       steps' = nextSteps,
+      invs' = nextInvs,
       nextStepId' = nextStepId,
       logLen' = logLen,
+      lastCommitOriginOk' = lastCommitOriginOk,
       badTransition' = badTransition,
     }
   }
 
-  // 9. Complete (or finish aborting) an in-flight step, releasing its RCU pin and session slot
+  // 9. Complete (or finish aborting) an in-flight step, fencing its invocation subtree and releasing its pin.
   action finishStep: bool = {
     nondet idx = steps.indices().oneOf()
     val target = steps[idx]
     val nextSteps = removeStepList(steps, target.stepId)
+    val fencedInvs = fenceInvocationSubtree(invs, target.stepId)
+    val nextInvs = fencedInvs.select(iv => iv.active)
     all {
       steps.length() > 0,
       removeStep_ensures(steps, target.stepId, nextSteps),
+      fenceInvocationSubtree_ensures(invs, target.stepId, fencedInvs),
       gens' = gens,
       nextGenId' = nextGenId,
       activeGenId' = activeGenId,
       rollbackGenId' = rollbackGenId,
       swap' = swap,
       steps' = nextSteps,
+      invs' = nextInvs,
       nextStepId' = nextStepId,
       logLen' = logLen + 1,
+      lastCommitOriginOk' = lastCommitOriginOk,
       badTransition' = badTransition,
     }
   }
@@ -322,9 +392,11 @@ module keel {
       rollbackGenId' = rollbackGenId,
       swap' = swap,
       steps' = steps,
+      invs' = invs,
       nextStepId' = nextStepId,
       logLen' = logLen + 1,
-      badTransition' = badTransition or not(trulyAllowed),
+      lastCommitOriginOk' = lastCommitOriginOk,
+      badTransition' = (badTransition or not(trulyAllowed)),
     }
   }
 
@@ -343,9 +415,11 @@ module keel {
       rollbackGenId' = rollbackGenId,
       swap' = swap,
       steps' = steps,
+      invs' = invs,
       nextStepId' = nextStepId,
       logLen' = logLen + 1,
-      badTransition' = badTransition or not(trulyAllowed),
+      lastCommitOriginOk' = lastCommitOriginOk,
+      badTransition' = (badTransition or not(trulyAllowed)),
     }
   }
 
@@ -430,7 +504,11 @@ module keel {
       )
     )
 
-  // I8. No contract-weakening / illegal transition ever fired.
+  // I8. Origin-authorized commit: no generation ever commits on behalf of an aborted, fenced,
+  //     or already-settled originating invocation.
+  val OriginAuthorizedCommitInv = lastCommitOriginOk
+
+  // I9. No contract-weakening / illegal transition ever fired.
   val NoBadTransitionInv = not(badTransition)
 
   // Combined safety invariant checked exhaustively by TLC and challenged by `lemmascript-quint mutate`.
@@ -442,5 +520,6 @@ module keel {
     CommittedSoundInv and
     SessionExclusionInv and
     ReclaimingExclusiveInv and
+    OriginAuthorizedCommitInv and
     NoBadTransitionInv
 }

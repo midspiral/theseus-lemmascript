@@ -17,10 +17,10 @@ env:
 
 jobs:
   # Job 1: Unbounded LemmaScript + Dafny verification via Midspiral's reusable workflow.
-  # Verifies LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts — 83 VCs)
+  # Verifies LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts — 108 VCs)
   # and enforces additions-only freshness of proofs/src/kernel/*.dfy{.gen}.
   dafny:
-    name: Dafny Proofs (83 VCs)
+    name: Dafny Proofs (108 VCs)
     uses: midspiral/LemmaScript/.github/workflows/verify.yml@main
     with:
       backend: dafny

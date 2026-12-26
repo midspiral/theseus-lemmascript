@@ -1803,3 +1803,39 @@ test("24. Cancelling an invocation with an unawaited cap.call does not crash the
     await vessel.shutdown();
   }
 });
+
+test("25. Verified kernel guard canCommitGeneration rejects the 7-step aborted-origin commit trace directly", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const vessel = new Vessel(bp0, { useWorkers: false });
+
+  // Exact 7-step reviewer trace:
+  //   startStep -> stageGeneration(originInvokeId) -> beginShadow -> abortStep -> finishStep -> shadowPass -> commitGeneration
+  const step = vessel.startStep(1);
+  const originInvokeId = vessel.getStepRootInvokeId(step.stepId);
+  assert.ok(originInvokeId !== undefined && originInvokeId >= 1);
+
+  const candId = vessel.stageGeneration({
+    proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+    baseGenId: 0,
+    originInvokeId,
+    blueprint: bp0,
+  });
+  vessel.beginShadow(candId);
+
+  // Even after abortStep alone (before finishStep), origin is fenced & step is aborting
+  vessel.abortStep(step.stepId);
+  vessel.finishStep(step.stepId);
+  vessel.markShadowPassed(candId);
+
+  // Direct commit must be rejected by the Dafny/TLC-verified kernel guard `canCommitGeneration`!
+  assert.throws(
+    () => vessel.commitGeneration(candId),
+    /commitGeneration rejected/,
+  );
+  assert.equal(vessel.getActiveGenId(), 0);
+  assert.equal(vessel.getSwapPhase().tag, "shadow");
+
+  // Clean recovery via abortSwap
+  vessel.abortSwap();
+  assert.equal(vessel.getSwapPhase().tag, "idle");
+});

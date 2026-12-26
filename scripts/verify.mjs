@@ -59,17 +59,31 @@ const stages = {
   quint() {
     run("node", [LQ, "check", "src/kernel/keel.ts", `--lsc=${LSC}`]);
     run("quint", ["typecheck", "specs/keel.qnt"]);
+    run("quint", ["typecheck", "specs/effects.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_no_rcu.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_escalation.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_async_reclaim.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_session_race.qnt"]);
     run("quint", ["typecheck", "specs/keel_bug_stale_proposal.qnt"]);
+    run("quint", ["typecheck", "specs/keel_bug_aborted_commit.qnt"]);
+    run("quint", ["typecheck", "specs/effects_bug_race_orphan.qnt"]);
+    run("quint", ["typecheck", "specs/effects_bug_shadow_leak.qnt"]);
     run("quint", [
       "run",
       "specs/keel.qnt",
       "--backend=typescript",
       "--main=keel",
       "--invariant=KeelSafety",
+      "--max-samples=300",
+      "--max-steps=30",
+      "--verbosity=1",
+    ]);
+    run("quint", [
+      "run",
+      "specs/effects.qnt",
+      "--backend=typescript",
+      "--main=effects",
+      "--invariant=EffectsSafety",
       "--max-samples=300",
       "--max-steps=30",
       "--verbosity=1",
@@ -124,10 +138,41 @@ const stages = {
       "--max-steps=15",
       "--verbosity=0",
     ]);
+    runExpectFail("aborted-commit-sim", "quint", [
+      "run",
+      "specs/keel_bug_aborted_commit.qnt",
+      "--backend=typescript",
+      "--main=keel_bug_aborted_commit",
+      "--invariant=OriginAuthorizedCommitInv",
+      "--max-samples=300",
+      "--max-steps=25",
+      "--verbosity=0",
+    ]);
+    runExpectFail("race-orphan-sim", "quint", [
+      "run",
+      "specs/effects_bug_race_orphan.qnt",
+      "--backend=typescript",
+      "--main=effects_bug_race_orphan",
+      "--invariant=NoUnauthorizedLiveEffectInv",
+      "--max-samples=200",
+      "--max-steps=15",
+      "--verbosity=0",
+    ]);
+    runExpectFail("shadow-leak-sim", "quint", [
+      "run",
+      "specs/effects_bug_shadow_leak.qnt",
+      "--backend=typescript",
+      "--main=effects_bug_shadow_leak",
+      "--invariant=NoUnauthorizedLiveEffectInv",
+      "--max-samples=200",
+      "--max-steps=15",
+      "--verbosity=0",
+    ]);
   },
 
   tlc() {
     run("node", [LQ, "verify", "specs/keel.qnt", "--main=keel", "--invariant=KeelSafety", "--verifier=tlc"]);
+    run("node", [LQ, "verify", "specs/effects.qnt", "--main=effects", "--invariant=EffectsSafety", "--verifier=tlc"]);
     runExpectFail("no-rcu-tlc", "node", [
       LQ,
       "verify",
@@ -168,6 +213,30 @@ const stages = {
       "--invariant=SwapCandidateInv",
       "--verifier=tlc",
     ]);
+    runExpectFail("aborted-commit-tlc", "node", [
+      LQ,
+      "verify",
+      "specs/keel_bug_aborted_commit.qnt",
+      "--main=keel_bug_aborted_commit",
+      "--invariant=OriginAuthorizedCommitInv",
+      "--verifier=tlc",
+    ]);
+    runExpectFail("race-orphan-tlc", "node", [
+      LQ,
+      "verify",
+      "specs/effects_bug_race_orphan.qnt",
+      "--main=effects_bug_race_orphan",
+      "--invariant=NoUnauthorizedLiveEffectInv",
+      "--verifier=tlc",
+    ]);
+    runExpectFail("shadow-leak-tlc", "node", [
+      LQ,
+      "verify",
+      "specs/effects_bug_shadow_leak.qnt",
+      "--main=effects_bug_shadow_leak",
+      "--invariant=NoUnauthorizedLiveEffectInv",
+      "--verifier=tlc",
+    ]);
   },
 
   mutate() {
@@ -179,6 +248,20 @@ const stages = {
       "--main=keel",
       "--invariant=KeelSafety",
       "--fn=canProposeCaps,canStageGeneration,canBeginShadow,canCommitGeneration,canUseAsRollbackAnchor,canStartStep,canBeginTerminateGeneration,canCompleteTerminateGeneration",
+      "--mode=simulate",
+      "--max-samples=300",
+      "--max-steps=30",
+      "--seed=0x735e",
+      `--lsc=${LSC}`,
+    ]);
+    run("node", [
+      LQ,
+      "mutate",
+      "src/kernel/keel.ts",
+      "--spec=specs/effects.qnt",
+      "--main=effects",
+      "--invariant=EffectsSafety",
+      "--fn=canSpawnChildInvocation,canApplyLiveEffect,canStageGeneration,canCommitGeneration",
       "--mode=simulate",
       "--max-samples=300",
       "--max-steps=30",
