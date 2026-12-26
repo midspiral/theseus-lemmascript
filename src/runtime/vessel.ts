@@ -427,8 +427,23 @@ export class Vessel {
     wellFormedOverride?: boolean;
     allowRootProposer?: boolean;
   }): number {
-    const baseGenId = params.baseGenId ?? this.activeGenId;
     const originInvokeId = params.originInvokeId ?? -1;
+    const originInv =
+      originInvokeId >= 0
+        ? this.invs.find(iv => iv.invokeId === originInvokeId)
+        : undefined;
+    if (
+      originInvokeId >= 0 &&
+      originInv &&
+      params.baseGenId !== undefined &&
+      params.baseGenId !== originInv.genId
+    ) {
+      throw new KeelBoundaryError(
+        `stageGeneration rejected: originInvokeId=${originInvokeId} belongs to gen ${originInv.genId}, not baseGenId=${params.baseGenId}`,
+      );
+    }
+    const baseGenId =
+      params.baseGenId ?? (originInv ? originInv.genId : this.activeGenId);
     const proposerAllowed = params.proposerCaps.has(PROPOSE_CAP);
     let wellFormed: boolean;
     let capsSafe: boolean;
@@ -1000,7 +1015,25 @@ export class Vessel {
       };
     }
 
-    const baseGenId = params.baseGenId ?? this.activeGenId;
+    const originInv =
+      originInvokeId >= 0
+        ? this.invs.find(iv => iv.invokeId === originInvokeId)
+        : undefined;
+    if (
+      originInvokeId >= 0 &&
+      originInv &&
+      params.baseGenId !== undefined &&
+      params.baseGenId !== originInv.genId
+    ) {
+      return {
+        ok: false,
+        stage: "rejected_stale",
+        reason: `Stale proposal: origin invocation ${originInvokeId} belongs to gen ${originInv.genId}, not baseGenId ${params.baseGenId}`,
+      };
+    }
+
+    const baseGenId =
+      params.baseGenId ?? (originInv ? originInv.genId : this.activeGenId);
     if (baseGenId !== this.activeGenId) {
       return {
         ok: false,

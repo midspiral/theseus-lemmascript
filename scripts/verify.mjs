@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,15 +17,28 @@ function run(cmd, args, opts = {}) {
   execFileSync(cmd, args, { cwd: ROOT, stdio: "inherit", ...opts });
 }
 
-function runExpectFail(label, cmd, args) {
+function runExpectFail(label, cmd, args, { mode = "sim" } = {}) {
   console.log(`\n$ [expect-fail: ${label}] ${cmd} ${args.join(" ")}`);
-  try {
-    execFileSync(cmd, args, { cwd: ROOT, stdio: "pipe" });
-  } catch {
-    console.log(`  ✓ Negative control caught as expected (${label})`);
-    return;
+  const res = spawnSync(cmd, args, { cwd: ROOT, encoding: "utf8" });
+  if (res.error) {
+    throw new Error(`Negative control (${label}) failed to spawn: ${res.error.message}`);
   }
-  throw new Error(`Negative control unexpectedly passed: ${label}`);
+  if (res.status === 0) {
+    throw new Error(`Negative control unexpectedly passed: ${label}`);
+  }
+  const output = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+  const isViolation =
+    mode === "tlc"
+      ? /Error:\s*Invariant\s+\S+\s+is violated\./.test(output) &&
+        /\[violation\]\s+Found an issue/i.test(output)
+      : /error:\s*Invariant violated/i.test(output) ||
+        /\[violation\]\s+Found an issue/i.test(output);
+  if (!isViolation) {
+    throw new Error(
+      `Negative control (${label}) failed for a non-violation reason (exit=${res.status}):\n${output.trim()}`,
+    );
+  }
+  console.log(`  ✓ Negative control caught invariant violation as expected (${label})`);
 }
 
 function assertAxiomFree(relPaths) {
@@ -180,7 +193,7 @@ const stages = {
       "--main=keel_bug_no_rcu",
       "--invariant=RcuPinningInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
     runExpectFail("escalation-tlc", "node", [
       LQ,
       "verify",
@@ -188,7 +201,7 @@ const stages = {
       "--main=keel_bug_escalation",
       "--invariant=CommittedSoundInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
     runExpectFail("async-reclaim-tlc", "node", [
       LQ,
       "verify",
@@ -196,7 +209,7 @@ const stages = {
       "--main=keel_bug_async_reclaim",
       "--invariant=UnbrickableRollbackInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
     runExpectFail("session-race-tlc", "node", [
       LQ,
       "verify",
@@ -204,7 +217,7 @@ const stages = {
       "--main=keel_bug_session_race",
       "--invariant=SessionExclusionInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
     runExpectFail("stale-proposal-tlc", "node", [
       LQ,
       "verify",
@@ -212,7 +225,7 @@ const stages = {
       "--main=keel_bug_stale_proposal",
       "--invariant=SwapCandidateInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
     runExpectFail("aborted-commit-tlc", "node", [
       LQ,
       "verify",
@@ -220,7 +233,7 @@ const stages = {
       "--main=keel_bug_aborted_commit",
       "--invariant=OriginAuthorizedCommitInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
     runExpectFail("race-orphan-tlc", "node", [
       LQ,
       "verify",
@@ -228,7 +241,7 @@ const stages = {
       "--main=effects_bug_race_orphan",
       "--invariant=NoUnauthorizedLiveEffectInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
     runExpectFail("shadow-leak-tlc", "node", [
       LQ,
       "verify",
@@ -236,7 +249,7 @@ const stages = {
       "--main=effects_bug_shadow_leak",
       "--invariant=NoUnauthorizedLiveEffectInv",
       "--verifier=tlc",
-    ]);
+    ], { mode: "tlc" });
   },
 
   mutate() {

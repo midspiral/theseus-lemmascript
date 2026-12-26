@@ -1839,3 +1839,66 @@ test("25. Verified kernel guard canCommitGeneration rejects the 7-step aborted-o
   vessel.abortSwap();
   assert.equal(vessel.getSwapPhase().tag, "idle");
 });
+
+test("26. Stale-origin host API calls (omitted or mismatched baseGenId) are rejected by stageGeneration and proposeAndEvolve", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const vessel = new Vessel(bp0, { useWorkers: false });
+
+  // Pin a live step on Gen 0
+  const step0 = vessel.startStep(1);
+  const originOnG0 = vessel.getStepRootInvokeId(step0.stepId)!;
+  assert.ok(originOnG0 >= 1);
+
+  // Host commits Gen 1 while step0 is still running on Gen 0
+  const g1 = await vessel.proposeAndEvolve({
+    proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+    blueprint: bp0,
+  });
+  assert.equal(g1.ok, true);
+  assert.equal(vessel.getActiveGenId(), 1);
+
+  // 1) proposeAndEvolve with stale originInvokeId (omitted baseGenId) must reject as rejected_stale
+  const resOmitted = await vessel.proposeAndEvolve({
+    proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+    blueprint: bp0,
+    originInvokeId: originOnG0,
+  });
+  assert.equal(resOmitted.ok, false);
+  assert.equal(resOmitted.stage, "rejected_stale");
+  assert.equal(vessel.getActiveGenId(), 1);
+
+  // 2) proposeAndEvolve with stale originInvokeId and mismatched baseGenId=1 must also reject
+  const resMismatched = await vessel.proposeAndEvolve({
+    proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+    blueprint: bp0,
+    baseGenId: 1,
+    originInvokeId: originOnG0,
+  });
+  assert.equal(resMismatched.ok, false);
+  assert.equal(resMismatched.stage, "rejected_stale");
+  assert.equal(vessel.getActiveGenId(), 1);
+
+  // 3) Low-level stageGeneration with stale originInvokeId (omitted or mismatched baseGenId) must throw
+  assert.throws(
+    () =>
+      vessel.stageGeneration({
+        proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+        originInvokeId: originOnG0,
+        blueprint: bp0,
+      }),
+    /stageGeneration rejected/,
+  );
+  assert.throws(
+    () =>
+      vessel.stageGeneration({
+        proposerCaps: new Set(BOOTSTRAP_AGENT_CAPS),
+        baseGenId: 1,
+        originInvokeId: originOnG0,
+        blueprint: bp0,
+      }),
+    /stageGeneration rejected/,
+  );
+  assert.equal(vessel.getSwapPhase().tag, "idle");
+
+  vessel.finishStep(step0.stepId);
+});
