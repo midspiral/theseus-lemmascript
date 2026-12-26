@@ -6,7 +6,7 @@
   "type": "module",
   "description": "Ship-of-Theseus self-modifying, hot-swappable, open-protocol agent harness verified with LemmaScript and lemmascript-quint",
   "scripts": {
-    "typecheck": "node ../LemmaScript/node_modules/typescript/bin/tsc --noEmit",
+    "typecheck": "node scripts/verify.mjs typecheck",
     "verify:dafny": "node scripts/verify.mjs dafny",
     "verify:quint": "node scripts/verify.mjs quint",
     "verify:tlc": "node scripts/verify.mjs tlc",

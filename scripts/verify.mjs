@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
-const LSC = process.env.LEMMASCRIPT_LSC ?? resolve(ROOT, "../LemmaScript/tools/dist/lsc.js");
-const TSC = resolve(ROOT, "../LemmaScript/node_modules/typescript/bin/tsc");
-const LQ = process.env.LEMMASCRIPT_QUINT_CLI ?? resolve(ROOT, "../lemmascript-quint/dist/cli.js");
+const LEMMASCRIPT_ROOT = process.env.LEMMASCRIPT_ROOT ?? resolve(ROOT, "../LemmaScript");
+const LEMMASCRIPT_QUINT_ROOT = process.env.LEMMASCRIPT_QUINT_ROOT ?? resolve(ROOT, "../lemmascript-quint");
+const LSC = process.env.LEMMASCRIPT_LSC ?? resolve(LEMMASCRIPT_ROOT, "tools/dist/lsc.js");
+const TSC = resolve(LEMMASCRIPT_ROOT, "node_modules/typescript/bin/tsc");
+const LQ = process.env.LEMMASCRIPT_QUINT_CLI ?? resolve(LEMMASCRIPT_QUINT_ROOT, "dist/cli.js");
 
 function run(cmd, args, opts = {}) {
   console.log(`\n$ ${cmd} ${args.join(" ")}`);
@@ -25,6 +28,20 @@ function runExpectFail(label, cmd, args) {
   throw new Error(`Negative control unexpectedly passed: ${label}`);
 }
 
+function assertAxiomFree(relPaths) {
+  for (const rel of relPaths) {
+    const text = readFileSync(resolve(ROOT, rel), "utf8");
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const code = lines[i].replace(/\/\/.*$/, "");
+      if (/\b(assume|axiom)\b/.test(code)) {
+        throw new Error(`Forbidden assume/axiom found in ${rel}:${i + 1}: ${lines[i].trim()}`);
+      }
+    }
+  }
+  console.log(`  ✓ Axiom/assume check passed (${relPaths.join(", ")})`);
+}
+
 const stages = {
   typecheck() {
     run("node", [TSC, "--noEmit"]);
@@ -33,8 +50,10 @@ const stages = {
   dafny() {
     run("node", [LSC, "gen-check", "--backend=dafny", "src/kernel/keel.ts"]);
     run("node", [LSC, "gen-check", "--backend=dafny", "src/kernel/protocols.ts"]);
-    run("/bin/sh", ["-c", "dafny verify proofs/src/kernel/keel.dfy"]);
-    run("/bin/sh", ["-c", "dafny verify proofs/src/kernel/protocols.dfy"]);
+    assertAxiomFree(["proofs/src/kernel/keel.dfy", "proofs/src/kernel/protocols.dfy"]);
+    const solverArg = process.env.DAFNY_SOLVER_PATH ? ` --solver-path "${process.env.DAFNY_SOLVER_PATH}"` : "";
+    run("/bin/sh", ["-c", `dafny verify${solverArg} proofs/src/kernel/keel.dfy`]);
+    run("/bin/sh", ["-c", `dafny verify${solverArg} proofs/src/kernel/protocols.dfy`]);
   },
 
   quint() {

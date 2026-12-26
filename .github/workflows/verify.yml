@@ -1,10 +1,11 @@
-name: CI
+name: Verify
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,9 +17,10 @@ env:
 
 jobs:
   # Job 1: Unbounded LemmaScript + Dafny verification via Midspiral's reusable workflow.
-  # Checks LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts),
-  # verifies all 79 Dafny VCs, and enforces additions-only freshness of proofs/*.dfy{.gen}.
-  lemmascript:
+  # Verifies LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts — 79 VCs)
+  # and enforces additions-only freshness of proofs/src/kernel/*.dfy{.gen}.
+  dafny:
+    name: Dafny Proofs (79 VCs)
     uses: midspiral/LemmaScript/.github/workflows/verify.yml@main
     with:
       backend: dafny
@@ -26,10 +28,11 @@ jobs:
       ls-ref: main
       typecheck: false
 
-  # Job 2: Typecheck, Quint contract emission & freshness, exhaustive TLC + negative controls,
+  # Job 2: Typecheck, axiom check, Quint contract freshness, exhaustive TLC + negative controls,
   # contract mutation adequacy, live MBT (control plane + real Node Worker Threads), e2e, and demo.
-  quint-tlc-mbt:
-    runs-on: ubuntu-latest
+  protocol-and-tests:
+    name: TLC, Mutants, MBT, E2E & Demo
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout theseus-lemmascript
@@ -57,7 +60,7 @@ jobs:
           node-version: '24'
 
       - name: Setup Java (for Apalache / TLC)
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
@@ -72,6 +75,10 @@ jobs:
 
       - name: Install Quint CLI
         run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Verify committed Dafny proofs are axiom-free
+        working-directory: theseus-lemmascript
+        run: '! grep -En "\b(assume|axiom)\b" proofs/src/kernel/keel.dfy proofs/src/kernel/protocols.dfy'
 
       - name: Typecheck
         working-directory: theseus-lemmascript
