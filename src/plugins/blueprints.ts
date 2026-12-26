@@ -125,13 +125,51 @@ export function buildCompactorEvolution(base: GenerationBlueprint, maxMessages =
 
   const keepLastNSource = `
     const MAX = ${maxMessages};
+    function groupMessages(msgs) {
+      const groups = [];
+      let i = 0;
+      while (i < msgs.length) {
+        const m = msgs[i];
+        if (m.role === "assistant" && Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
+          const grp = [m];
+          i++;
+          while (i < msgs.length && msgs[i].role === "tool") {
+            grp.push(msgs[i]);
+            i++;
+          }
+          groups.push(grp);
+        } else if (m.role === "tool") {
+          if (groups.length > 0) groups[groups.length - 1].push(m);
+          i++;
+        } else {
+          groups.push([m]);
+          i++;
+        }
+      }
+      return groups;
+    }
     export async function compact(payload) {
       const msgs = payload.messages ?? [];
       if (msgs.length <= MAX) {
         return { messages: msgs, compactedCount: 0 };
       }
-      const dropped = msgs.length - MAX;
-      const tail = msgs.slice(-MAX);
+      const groups = groupMessages(msgs);
+      const keptGroups = [];
+      let keptLen = 0;
+      for (let g = groups.length - 1; g >= 0; g--) {
+        const grp = groups[g];
+        if (keptGroups.length === 0 || keptLen + grp.length <= MAX) {
+          keptGroups.unshift(grp);
+          keptLen += grp.length;
+        } else {
+          break;
+        }
+      }
+      const tail = keptGroups.flat();
+      const dropped = msgs.length - tail.length;
+      if (dropped <= 0) {
+        return { messages: msgs, compactedCount: 0 };
+      }
       return {
         messages: [
           { role: "assistant", content: "[compacted " + dropped + " older msgs]", genId: -1 },

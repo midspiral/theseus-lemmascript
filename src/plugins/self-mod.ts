@@ -122,14 +122,48 @@ function buildScenarioPatch(scenario: string, sessionId: number): {
             caps: [],
             source: `
               const MAX = 3;
+              function groupMessages(msgs) {
+                const groups = [];
+                let i = 0;
+                while (i < msgs.length) {
+                  const m = msgs[i];
+                  if (m.role === "assistant" && Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
+                    const grp = [m];
+                    i++;
+                    while (i < msgs.length && msgs[i].role === "tool") { grp.push(msgs[i]); i++; }
+                    groups.push(grp);
+                  } else if (m.role === "tool") {
+                    if (groups.length > 0) groups[groups.length - 1].push(m);
+                    i++;
+                  } else {
+                    groups.push([m]);
+                    i++;
+                  }
+                }
+                return groups;
+              }
               export async function compact(payload) {
                 const msgs = payload.messages ?? [];
                 if (msgs.length <= MAX) return { messages: msgs, compactedCount: 0 };
-                const dropped = msgs.length - MAX;
+                const groups = groupMessages(msgs);
+                const keptGroups = [];
+                let keptLen = 0;
+                for (let g = groups.length - 1; g >= 0; g--) {
+                  const grp = groups[g];
+                  if (keptGroups.length === 0 || keptLen + grp.length <= MAX) {
+                    keptGroups.unshift(grp);
+                    keptLen += grp.length;
+                  } else {
+                    break;
+                  }
+                }
+                const tail = keptGroups.flat();
+                const dropped = msgs.length - tail.length;
+                if (dropped <= 0) return { messages: msgs, compactedCount: 0 };
                 return {
                   messages: [
                     { role: "assistant", content: "[compacted " + dropped + " older msgs]", genId: -1 },
-                    ...msgs.slice(-MAX),
+                    ...tail,
                   ],
                   compactedCount: dropped,
                 };
@@ -185,20 +219,42 @@ function buildScenarioPatch(scenario: string, sessionId: number): {
             caps: [],
             source: `
               const TAIL = 2;
+              function groupMessages(msgs) {
+                const groups = [];
+                let i = 0;
+                while (i < msgs.length) {
+                  const m = msgs[i];
+                  if (m.role === "assistant" && Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
+                    const grp = [m];
+                    i++;
+                    while (i < msgs.length && msgs[i].role === "tool") { grp.push(msgs[i]); i++; }
+                    groups.push(grp);
+                  } else if (m.role === "tool") {
+                    if (groups.length > 0) groups[groups.length - 1].push(m);
+                    i++;
+                  } else {
+                    groups.push([m]);
+                    i++;
+                  }
+                }
+                return groups;
+              }
               export async function compact(payload) {
                 const msgs = payload.messages ?? [];
-                if (msgs.length <= TAIL + 1) return { messages: msgs, compactedCount: 0 };
-                const head = msgs.slice(0, -TAIL);
-                const pinned = head.filter(m =>
-                  typeof m.content === "string" && (m.content.includes("CRITICAL") || m.content.includes("mission"))
+                const groups = groupMessages(msgs);
+                if (groups.length <= TAIL + 1) return { messages: msgs, compactedCount: 0 };
+                const headGroups = groups.slice(0, -TAIL);
+                const tailGroups = groups.slice(-TAIL);
+                const pinnedGroups = headGroups.filter(grp =>
+                  grp.some(m => typeof m.content === "string" && (m.content.includes("CRITICAL") || m.content.includes("mission")))
                 );
-                const dropped = head.length - pinned.length;
+                const kept = [...pinnedGroups.slice(-1).flat(), ...tailGroups.flat()];
+                const dropped = msgs.length - kept.length;
                 if (dropped <= 0) return { messages: msgs, compactedCount: 0 };
                 return {
                   messages: [
-                    { role: "assistant", content: "[keyword-compacted " + dropped + " msgs; pinned " + pinned.length + "]", genId: -1 },
-                    ...pinned.slice(-1),
-                    ...msgs.slice(-TAIL),
+                    { role: "assistant", content: "[keyword-compacted " + dropped + " msgs; pinned " + pinnedGroups.length + "]", genId: -1 },
+                    ...kept,
                   ],
                   compactedCount: dropped,
                 };

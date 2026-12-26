@@ -98,7 +98,14 @@ test("1. Open-ended self-extension: agent invents brand-new proto:compactor-stra
     assert.equal(t4.ok, true);
     assert.equal(t4.value.genId, 1);
     assert.ok(t4.value.hookTrace.some((h: string) => h.startsWith("compactor:keep-last-n-strat")));
-    assert.equal(t4.value.transcriptLen, 5); // [compacted summary] + 3 kept + assistant reply
+    // Group-safe compaction avoids splitting Turn 3's [user("inspect"), tool("inspect_protocols")] group:
+    // [compacted summary] + 2 whole tail msgs + assistant reply = 4 (zero orphaned tool messages).
+    assert.equal(t4.value.transcriptLen, 4);
+    assert.equal(
+      vessel.log.readCell<ChatMessage[]>(1, "transcript")!.some(m => m.role === "tool"),
+      false,
+      "Compaction must not leave an orphaned tool message at the start of the kept tail",
+    );
 
     // Verify owner-keyed relational retraction cleanly removes `compactor-host` and its protocol
     const bpRetracted = retractOwnerFromBlueprint(bp1, "compactor-host");
@@ -429,6 +436,14 @@ test("6. Ordinary agent loop `evolve:compactor` and `api-llm` OpenAI tool-callin
                 id: "call_1",
                 type: "function",
                 function: {
+                  name: "read_note",
+                  arguments: JSON.stringify({ path: "mission.md" }),
+                },
+              },
+              {
+                id: "call_2",
+                type: "function",
+                function: {
                   name: "propose_evolution",
                   arguments: JSON.stringify({ scenario: "compactor" }),
                 },
@@ -440,8 +455,13 @@ test("6. Ordinary agent loop `evolve:compactor` and `api-llm` OpenAI tool-callin
     });
     assert.deepEqual(parsedCall, {
       kind: "tool_call",
-      toolName: "propose_evolution",
-      toolArgs: { scenario: "compactor" },
+      toolName: "read_note",
+      toolArgs: { path: "mission.md" },
+      toolCallId: "call_1",
+      toolCalls: [
+        { id: "call_1", toolName: "read_note", toolArgs: { path: "mission.md" } },
+        { id: "call_2", toolName: "propose_evolution", toolArgs: { scenario: "compactor" } },
+      ],
     });
 
     const parsedReply = parseOpenAiDecision({
@@ -852,6 +872,278 @@ test("12. Already-started evolve.propose awaiting shadow verification cannot com
       undefined,
       "Aborted turn must not write to durable session transcript after fencing",
     );
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("13. Multi-tool-call execution preserves native assistant.tool_calls and tool_call_id wire protocol", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const llm = bp0.modules.find(m => m.id === "mock-llm")!;
+  delete llm.filePath;
+  llm.source = `
+    export async function decide(payload) {
+      if (payload.toolHistory && payload.toolHistory.length > 0) {
+        return { kind: "reply", text: "executed " + payload.toolHistory.map(t => t.toolName).join("+") };
+      }
+      return {
+        kind: "tool_call",
+        toolCalls: [
+          { id: "call_a", toolName: "read_note", toolArgs: { path: "mission.md" } },
+          { id: "call_b", toolName: "inspect_protocols", toolArgs: {} },
+        ],
+      };
+    }
+  `;
+
+  const vessel = new Vessel(bp0, {
+    initialNotes: { "mission.md": "Preserve all parallel tool calls." },
+  });
+  await vessel.boot();
+
+  try {
+    const out = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "read mission and inspect" },
+    ).promise;
+    assert.equal(out.ok, true);
+    assert.equal(out.value.reply, "executed read_note+inspect_protocols");
+    assert.equal(out.value.toolHistory.length, 2);
+
+    const transcript = vessel.log.readCell<ChatMessage[]>(1, "transcript")!;
+    assert.equal(transcript.length, 5); // user, assistant(toolCalls), tool(call_a), tool(call_b), assistant(reply)
+    assert.equal(transcript[1].role, "assistant");
+    assert.equal(transcript[1].toolCalls?.length, 2);
+    assert.equal(transcript[2].role, "tool");
+    assert.equal(transcript[2].toolCallId, "call_a");
+    assert.equal(transcript[3].role, "tool");
+    assert.equal(transcript[3].toolCallId, "call_b");
+
+    const wire = buildOpenAiRequestBody({
+      model: "test-model",
+      systemPrompt: "sys",
+      messages: transcript,
+      tools: buildOpenAiTools(vessel.resolveProtocol("proto:tool")),
+    });
+    const wireMsgs = wire.messages as Array<Record<string, unknown>>;
+    // wireMsgs: [system, user, assistant(tool_calls), tool(call_a), tool(call_b), assistant]
+    assert.equal(wireMsgs[2].role, "assistant");
+    assert.equal((wireMsgs[2].tool_calls as unknown[]).length, 2);
+    assert.equal(wireMsgs[3].role, "tool");
+    assert.equal(wireMsgs[3].tool_call_id, "call_a");
+    assert.equal(wireMsgs[4].role, "tool");
+    assert.equal(wireMsgs[4].tool_call_id, "call_b");
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("14. Group-safe compaction in both keep-last-n and keyword-compactor never orphans tool_calls or tool results", async () => {
+  const assertValidToolGroups = (msgs: ChatMessage[], label: string) => {
+    const pendingIds = new Set<string>();
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+        assert.equal(pendingIds.size, 0, `${label}: previous toolCalls left unanswered before index ${i}`);
+        for (const tc of m.toolCalls) {
+          assert.ok(tc.id, `${label}: toolCall missing id`);
+          pendingIds.add(tc.id!);
+        }
+      } else if (m.role === "tool") {
+        assert.ok(
+          m.toolCallId && pendingIds.has(m.toolCallId),
+          `${label}: orphaned tool message at index ${i} (${JSON.stringify(m)})`,
+        );
+        pendingIds.delete(m.toolCallId!);
+      } else {
+        assert.equal(
+          pendingIds.size,
+          0,
+          `${label}: assistant toolCalls missing results [${[...pendingIds]}] before ${m.role} at index ${i}`,
+        );
+      }
+    }
+    assert.equal(pendingIds.size, 0, `${label}: trailing unanswered toolCalls [${[...pendingIds]}]`);
+  };
+
+  // Build a realistic OpenAI transcript with TWO multi-tool-call groups (one containing CRITICAL in tool result)
+  const sampleMessages: ChatMessage[] = [
+    { role: "user", content: "turn 1", genId: 0 },
+    {
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        { id: "c1", toolName: "read_note", toolArgs: { path: "mission.md" } },
+        { id: "c2", toolName: "inspect_protocols", toolArgs: {} },
+      ],
+      genId: 0,
+    },
+    { role: "tool", toolName: "read_note", toolCallId: "c1", content: "{\"note\":\"CRITICAL: keep auth safe\"}", genId: 0 },
+    { role: "tool", toolName: "inspect_protocols", toolCallId: "c2", content: "{\"ok\":true}", genId: 0 },
+    { role: "assistant", content: "got critical note", genId: 0 },
+    { role: "user", content: "turn 2 chatter", genId: 0 },
+    { role: "assistant", content: "chatter reply", genId: 0 },
+    { role: "user", content: "turn 3", genId: 0 },
+    {
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        { id: "c3", toolName: "read_note", toolArgs: { path: "a.md" } },
+        { id: "c4", toolName: "read_note", toolArgs: { path: "b.md" } },
+      ],
+      genId: 0,
+    },
+    { role: "tool", toolName: "read_note", toolCallId: "c3", content: "{\"a\":1}", genId: 0 },
+    { role: "tool", toolName: "read_note", toolCallId: "c4", content: "{\"b\":2}", genId: 0 },
+  ];
+
+  const bp0 = createBootstrapBlueprint();
+  const vessel = new Vessel(bp0, { shadowTimeoutMs: 2000 });
+  await vessel.boot();
+
+  try {
+    // Install keep-last-n via ordinary `evolve:compactor` (Gen 1)
+    const e1 = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "evolve:compactor" },
+    ).promise;
+    assert.equal(e1.ok, true);
+    assert.equal(vessel.getActiveGenId(), 1);
+
+    // Invoke keep-last-n directly on sampleMessages ending in a 3-msg tool group [assistant(c3,c4), c3, c4]
+    const kRes = await vessel.invokeInGeneration<{ messages: ChatMessage[]; compactedCount: number }>(
+      1,
+      1,
+      { moduleId: "keep-last-n", exportName: "compact" },
+      { messages: sampleMessages },
+      2000,
+    );
+    assert.equal(kRes.ok, true);
+    assert.ok(kRes.value.compactedCount > 0);
+    assertValidToolGroups(kRes.value.messages, "keep-last-n");
+    // Must keep the entire [assistant(c3,c4), tool(c3), tool(c4)] group intact!
+    assert.equal(kRes.value.messages.some(m => m.toolCallId === "c3"), true);
+    assert.equal(kRes.value.messages.some(m => m.toolCallId === "c4"), true);
+
+    // Replace with keyword-compactor via ordinary `evolve:replace-compactor` (Gen 2)
+    const e2 = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "evolve:replace-compactor" },
+    ).promise;
+    assert.equal(e2.ok, true);
+    assert.equal(vessel.getActiveGenId(), 2);
+
+    const kwRes = await vessel.invokeInGeneration<{ messages: ChatMessage[]; compactedCount: number }>(
+      2,
+      1,
+      { moduleId: "keyword-compactor", exportName: "compact" },
+      { messages: sampleMessages },
+      2000,
+    );
+    assert.equal(kwRes.ok, true);
+    assert.ok(kwRes.value.compactedCount > 0);
+    assertValidToolGroups(kwRes.value.messages, "keyword-compactor");
+    // Must pin the ENTIRE first tool-call group (assistant(c1,c2) + tool(c1) + tool(c2)) because c1 mentions CRITICAL!
+    assert.equal(kwRes.value.messages.some(m => m.toolCallId === "c1"), true);
+    assert.equal(kwRes.value.messages.some(m => m.toolCallId === "c2"), true);
+    assert.equal(kwRes.value.messages.some(m => m.toolCalls?.some(tc => tc.id === "c1")), true);
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("15. Undefined tool output is normalized at the source for durable transcript and REPL rendering", async () => {
+  const bp0 = createBootstrapBlueprint();
+  bp0.modules.push({
+    id: "void-tool-mod",
+    version: 1,
+    caps: [],
+    source: `export async function noopVoid() { return undefined; }`,
+  });
+  bp0.contributions.push({
+    id: "noop_void",
+    protocolId: "proto:tool",
+    owner: "void-tool-mod",
+    priority: 50,
+    target: { moduleId: "void-tool-mod", version: 1, exportName: "noopVoid" },
+  });
+  const llm = bp0.modules.find(m => m.id === "mock-llm")!;
+  delete llm.filePath;
+  llm.source = `
+    export async function decide(payload) {
+      if (payload.lastToolResult) return { kind: "reply", text: "done" };
+      return { kind: "tool_call", toolName: "noop_void", toolArgs: {} };
+    }
+  `;
+
+  const vessel = new Vessel(bp0);
+  await vessel.boot();
+
+  try {
+    const out = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "call void tool" },
+    ).promise;
+    assert.equal(out.ok, true);
+    assert.equal(out.value.toolHistory[0].output, null);
+    assert.equal(typeof JSON.stringify(out.value.toolHistory[0].output), "string");
+
+    const transcript = vessel.log.readCell<ChatMessage[]>(1, "transcript")!;
+    const toolMsg = transcript.find(m => m.role === "tool")!;
+    assert.equal(toolMsg.content, "null");
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("16. Partial-success durability: post-evolution HTTP 503 preserves committed gen and completed tool history", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const llm = bp0.modules.find(m => m.id === "mock-llm")!;
+  delete llm.filePath;
+  llm.source = `
+    export async function decide(payload) {
+      if (payload.isShadow) return { kind: "reply", text: "shadow-ok" };
+      if (payload.toolHistory && payload.toolHistory.length > 0) {
+        throw new Error("api-llm HTTP 503: upstream unavailable");
+      }
+      return {
+        kind: "tool_call",
+        toolCalls: [
+          { id: "call_evo", toolName: "propose_evolution", toolArgs: { scenario: "compactor" } },
+        ],
+      };
+    }
+  `;
+
+  const vessel = new Vessel(bp0, { shadowTimeoutMs: 2000 });
+  await vessel.boot();
+
+  try {
+    const out = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "upgrade even if follow-up 503s" },
+    ).promise;
+
+    assert.equal(out.ok, false);
+    assert.match(out.error, /HTTP 503/);
+    // Evolution committed Gen 1 before the follow-up LLM call failed
+    assert.equal(vessel.getActiveGenId(), 1);
+    assert.ok(vessel.introspectProtocols().some(p => p.id === "proto:compactor-strategy"));
+
+    // Durable transcript checkpointed the user turn, assistant tool call, and propose_evolution result!
+    const transcript = vessel.log.readCell<ChatMessage[]>(1, "transcript")!;
+    assert.equal(transcript.length, 3);
+    assert.equal(transcript[0].role, "user");
+    assert.equal(transcript[1].role, "assistant");
+    assert.equal(transcript[1].toolCalls?.[0]?.id, "call_evo");
+    assert.equal(transcript[2].role, "tool");
+    assert.equal(transcript[2].toolCallId, "call_evo");
+    assert.match(transcript[2].content, /"stage":"committed"/);
   } finally {
     await vessel.shutdown();
   }

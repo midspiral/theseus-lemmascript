@@ -9,11 +9,12 @@ function printHelp() {
 Commands:
   /gen         Show active generation, rollback anchor, and live Worker isolates
   /protocols   List all live open protocols and priority-ordered contributors
-  /rollback    Roll back one generation via the verified rollback anchor
+  /rollback    Roll back one generation and reclaim eligible Worker isolates
   /transcript  Show durable session transcript summary
   /notes       List notes in the host note store
   /help        Show this help message
   /quit        Shut down all Worker Threads and exit
+  Ctrl+C       Abort an in-flight/hung turn and return to the prompt (press while idle to exit)
 
 Ideas to try with the live model:
   - Read mission.md and list your live open protocols.
@@ -51,6 +52,7 @@ async function main() {
     },
     bootTimeoutMs: 5000,
     shadowTimeoutMs: 3000,
+    abortGraceMs: 300,
     shadowRunner: async (host, candidateGenId) => {
       const res = await host.invokeInGeneration<{ reply: string }>(
         candidateGenId,
@@ -65,17 +67,36 @@ async function main() {
 
   await vessel.boot();
   console.log(`Theseus interactive live LLM session (model=${model}, activeGen=0, rollbackAnchor=-1)`);
-  console.log("Type a message, or /help for commands and live self-evolution ideas.\n");
+  console.log("Type a message, /help for commands, or press Ctrl+C during a hung turn to abort & recover.\n");
 
   const rl = createInterface({ input, output });
+  let activeTurn: { abort(): void } | null = null;
+  let exitRequested = false;
+
+  // Handle Ctrl+C cleanly: if a turn is running (even hung in an uncooperative tool),
+  // immediately fence & abort it so the operator returns to the prompt for `/rollback` or `/quit`.
+  const onSigint = () => {
+    if (activeTurn) {
+      console.log("\n[aborting in-flight turn (fencing host effects, grace=300ms)...]");
+      activeTurn.abort();
+      return;
+    }
+    exitRequested = true;
+    console.log("\nShutting down...");
+    rl.close();
+  };
+  process.on("SIGINT", onSigint);
+  rl.on("SIGINT", onSigint);
+
   try {
-    while (true) {
+    while (!exitRequested) {
       let line: string;
       try {
         line = await rl.question(`[gen ${vessel.getActiveGenId()}] you> `);
       } catch {
         break;
       }
+      if (exitRequested) break;
       const trimmed = line.trim();
       if (!trimmed) continue;
 
@@ -107,8 +128,13 @@ async function main() {
         const msgs = vessel.log.readCell<ChatMessage[]>(1, "transcript") ?? [];
         console.log(`Durable transcript (${msgs.length} messages):`);
         for (const m of msgs.slice(-10)) {
-          const label = m.toolName ? `tool:${m.toolName}` : m.role;
-          console.log(`  [G${m.genId} ${label}] ${m.content.slice(0, 140)}`);
+          const label = m.toolName
+            ? `tool:${m.toolName}`
+            : m.toolCalls?.length
+              ? `assistant->tools(${m.toolCalls.map(c => c.toolName).join(",")})`
+              : m.role;
+          const body = m.content || (m.toolCalls ? JSON.stringify(m.toolCalls) : "");
+          console.log(`  [G${m.genId} ${label}] ${body.slice(0, 140)}`);
         }
         continue;
       }
@@ -116,8 +142,10 @@ async function main() {
         try {
           const from = vessel.getActiveGenId();
           vessel.rollbackGeneration();
+          const reclaimed = await vessel.reclaimEligibleGenerations();
+          const reclaimedSuffix = reclaimed.length > 0 ? `, reclaimed=[${reclaimed.map(id => `G${id}`).join(", ")}]` : "";
           console.log(
-            `Rolled back G${from} -> G${vessel.getActiveGenId()} (next rollbackAnchor=${vessel.getRollbackGenId()})`,
+            `Rolled back G${from} -> G${vessel.getActiveGenId()} (next rollbackAnchor=${vessel.getRollbackGenId()}${reclaimedSuffix})`,
           );
         } catch (err) {
           console.log(`Rollback rejected: ${err instanceof Error ? err.message : String(err)}`);
@@ -126,7 +154,7 @@ async function main() {
       }
 
       const beforeGen = vessel.getActiveGenId();
-      const res = await vessel.launchPinnedStep<{
+      const launched = vessel.launchPinnedStep<{
         reply: string;
         genId: number;
         transcriptLen: number;
@@ -136,10 +164,22 @@ async function main() {
         1,
         { moduleId: "core-agent", exportName: "runTurn" },
         { sessionId: 1, userMessage: trimmed },
-      ).promise;
+      );
+      activeTurn = launched;
+      const res = await launched.promise;
+      activeTurn = null;
+
+      const afterGen = vessel.getActiveGenId();
+      if (afterGen !== beforeGen) {
+        console.log(`  ★ Evolved live: Gen ${beforeGen} -> Gen ${afterGen} (next turn runs on Gen ${afterGen})`);
+      }
 
       if (!res.ok) {
-        console.log(`[error] ${res.error}\n`);
+        if (res.aborted) {
+          console.log(`[aborted] ${res.error} (host effects fenced; run /rollback to reclaim a bad generation)\n`);
+        } else {
+          console.log(`[error] ${res.error}\n`);
+        }
         continue;
       }
 
@@ -149,16 +189,14 @@ async function main() {
       }
       if (toolHistory && toolHistory.length > 0) {
         for (const call of toolHistory) {
-          console.log(`  tool ${call.toolName}: ${JSON.stringify(call.output).slice(0, 180)}`);
+          const formatted = JSON.stringify(call.output) ?? "undefined";
+          console.log(`  tool ${call.toolName}: ${formatted.slice(0, 180)}`);
         }
-      }
-      const afterGen = vessel.getActiveGenId();
-      if (afterGen !== beforeGen) {
-        console.log(`  ★ Evolved live: Gen ${beforeGen} -> Gen ${afterGen} (next turn runs on Gen ${afterGen})`);
       }
       console.log(`[gen ${genId}] theseus> ${reply}\n`);
     }
   } finally {
+    process.off("SIGINT", onSigint);
     rl.close();
     await vessel.shutdown();
   }

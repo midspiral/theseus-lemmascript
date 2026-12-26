@@ -118,11 +118,22 @@ export interface VoyageEvent {
   detail?: Record<string, unknown>;
 }
 
+/** A single tool invocation requested by a `proto:llm` provider. */
+export interface ToolCallRequest {
+  id?: string;
+  toolName: string;
+  toolArgs?: Record<string, unknown>;
+}
+
 /** Chat message stored in durable session transcript state cells. */
 export interface ChatMessage {
   role: "user" | "assistant" | "tool";
   content: string;
   toolName?: string;
+  /** OpenAI `tool_call_id` linking a `role: "tool"` result to its preceding `assistant.toolCalls` entry. */
+  toolCallId?: string;
+  /** Present on `role: "assistant"` messages requesting one or more tool calls. */
+  toolCalls?: ToolCallRequest[];
   genId: number;
 }
 
@@ -132,6 +143,9 @@ export interface LlmDecision {
   text?: string;
   toolName?: string;
   toolArgs?: Record<string, unknown>;
+  toolCallId?: string;
+  /** Multiple simultaneous tool calls (native OpenAI `tool_calls`). */
+  toolCalls?: ToolCallRequest[];
 }
 
 /** Declarative view of a live protocol exposed for agent self-introspection. */

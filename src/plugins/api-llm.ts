@@ -4,6 +4,7 @@ import type {
   LlmDecision,
   PluginCapProxy,
   ProtocolIntrospection,
+  ToolCallRequest,
 } from "../runtime/types.ts";
 
 /**
@@ -169,29 +170,43 @@ export interface OpenAiChatResponse {
   }>;
 }
 
-/** Parse an OpenAI `/chat/completions` JSON response into a Theseus `LlmDecision`. */
+/** Parse an OpenAI `/chat/completions` JSON response into a Theseus `LlmDecision` (preserving all `tool_calls`). */
 export function parseOpenAiDecision(data: OpenAiChatResponse): LlmDecision {
   const msg = data.choices?.[0]?.message;
-  const firstCall = msg?.tool_calls?.[0];
-  if (firstCall?.function?.name) {
-    let toolArgs: Record<string, unknown> = {};
-    const rawArgs = firstCall.function.arguments;
-    if (typeof rawArgs === "string" && rawArgs.trim().length > 0) {
-      const parsed = JSON.parse(rawArgs);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        toolArgs = parsed as Record<string, unknown>;
+  const rawCalls = msg?.tool_calls;
+  if (Array.isArray(rawCalls) && rawCalls.length > 0) {
+    const calls: ToolCallRequest[] = [];
+    for (const call of rawCalls) {
+      if (!call?.function?.name) continue;
+      let toolArgs: Record<string, unknown> = {};
+      const rawArgs = call.function.arguments;
+      if (typeof rawArgs === "string" && rawArgs.trim().length > 0) {
+        const parsed = JSON.parse(rawArgs);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          toolArgs = parsed as Record<string, unknown>;
+        }
       }
+      calls.push({
+        ...(call.id ? { id: call.id } : {}),
+        toolName: call.function.name,
+        toolArgs,
+      });
     }
-    return {
-      kind: "tool_call",
-      toolName: firstCall.function.name,
-      toolArgs,
-    };
+    if (calls.length > 0) {
+      return {
+        kind: "tool_call",
+        ...(typeof msg?.content === "string" && msg.content.length > 0 ? { text: msg.content } : {}),
+        toolName: calls[0].toolName,
+        toolArgs: calls[0].toolArgs,
+        ...(calls[0].id ? { toolCallId: calls[0].id } : {}),
+        toolCalls: calls,
+      };
+    }
   }
   return { kind: "reply", text: String(msg?.content ?? "") };
 }
 
-/** Build the `/chat/completions` JSON body strictly from the provided options (no model heuristics). */
+/** Build the `/chat/completions` JSON body using native OpenAI tool-call messages when IDs are present. */
 export function buildOpenAiRequestBody(params: {
   model: string;
   systemPrompt: string;
@@ -200,15 +215,57 @@ export function buildOpenAiRequestBody(params: {
   reasoningEffort?: string;
 }): Record<string, unknown> {
   const { model, systemPrompt, messages, tools, reasoningEffort } = params;
+  const wireMessages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
+  const openToolCallIds = new Set<string>();
+
+  for (const m of messages) {
+    if (m.role === "assistant" && Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
+      const formattedCalls = m.toolCalls.map((tc, idx) => {
+        const id = tc.id ?? `call_${idx}`;
+        openToolCallIds.add(id);
+        return {
+          id,
+          type: "function",
+          function: {
+            name: tc.toolName,
+            arguments: JSON.stringify(tc.toolArgs ?? {}),
+          },
+        };
+      });
+      wireMessages.push({
+        role: "assistant",
+        content: m.content ? m.content : null,
+        tool_calls: formattedCalls,
+      });
+      continue;
+    }
+
+    if (m.role === "tool") {
+      if (m.toolCallId && openToolCallIds.has(m.toolCallId)) {
+        openToolCallIds.delete(m.toolCallId);
+        wireMessages.push({
+          role: "tool",
+          tool_call_id: m.toolCallId,
+          content: m.content,
+        });
+      } else {
+        wireMessages.push({
+          role: "user",
+          content: m.toolName ? `[tool:${m.toolName}] ${m.content}` : m.content,
+        });
+      }
+      continue;
+    }
+
+    wireMessages.push({
+      role: m.role,
+      content: m.content,
+    });
+  }
+
   const body: Record<string, unknown> = {
     model,
-    messages: [
-      { role: "system", content: systemPrompt },
-      ...messages.map(m => ({
-        role: m.role === "tool" ? "user" : m.role,
-        content: m.toolName ? `[tool:${m.toolName}] ${m.content}` : m.content,
-      })),
-    ],
+    messages: wireMessages,
   };
 
   if (tools.length > 0) {
