@@ -1,0 +1,63 @@
+name: TLC
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LEMMASCRIPT_REF: main
+  LEMMASCRIPT_QUINT_REF: main
+  QUINT_VERSION: 0.32.0
+
+jobs:
+  tlc:
+    name: Exhaustive TLC Model Checking
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout theseus-lemmascript
+        uses: actions/checkout@v6
+        with:
+          path: theseus-lemmascript
+
+      - name: Checkout LemmaScript
+        uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: ${{ env.LEMMASCRIPT_REF }}
+          path: LemmaScript
+
+      - name: Checkout lemmascript-quint
+        uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: ${{ env.LEMMASCRIPT_QUINT_REF }}
+          path: lemmascript-quint
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Setup Java (for Apalache / TLC)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build LemmaScript
+        working-directory: LemmaScript
+        run: npm ci && npm run build
+
+      - name: Build lemmascript-quint
+        working-directory: lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Install Quint CLI
+        run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Exhaustive TLC model checking + negative controls
+        working-directory: theseus-lemmascript
+        run: npm run verify:tlc

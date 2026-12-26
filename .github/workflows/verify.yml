@@ -28,13 +28,13 @@ jobs:
       ls-ref: main
       typecheck: false
 
-  # Job 2: Typecheck, axiom check, Quint contract freshness, exhaustive TLC + negative controls,
-  # live MBT (control plane + real Node Worker Threads), e2e, and demo.
-  # (Contract mutation adequacy runs on demand via .github/workflows/mutate.yml.)
+  # Job 2: Typecheck, axiom check, Quint contract freshness & simulation (+ 8 negative controls),
+  # live MBT (control plane + real Node Worker Threads), e2e, and demo — mirrors `npm run verify`.
+  # Heavyweight checks run on demand via .github/workflows/tlc.yml and .github/workflows/mutate.yml.
   protocol-and-tests:
-    name: TLC, MBT, E2E & Demo
+    name: Quint Sim, MBT, E2E & Demo
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - name: Checkout theseus-lemmascript
         uses: actions/checkout@v6
@@ -60,12 +60,6 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Setup Java (for Apalache / TLC)
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
       - name: Build LemmaScript
         working-directory: LemmaScript
         run: npm ci && npm run build
@@ -90,10 +84,6 @@ jobs:
         run: |
           npm run verify:quint
           git diff --exit-code -- src/kernel/keel.contracts.qnt
-
-      - name: Exhaustive TLC model checking + negative controls
-        working-directory: theseus-lemmascript
-        run: npm run verify:tlc
 
       - name: Live Quint MBT (control plane + real Node Worker Threads)
         working-directory: theseus-lemmascript
