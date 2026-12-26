@@ -71,18 +71,24 @@ async function main() {
 
   const rl = createInterface({ input, output });
   let activeTurn: { abort(): void } | null = null;
+  let promptAbort: AbortController | null = null;
   let exitRequested = false;
 
-  // Handle Ctrl+C cleanly: if a turn is running (even hung in an uncooperative tool),
-  // immediately fence & abort it so the operator returns to the prompt for `/rollback` or `/quit`.
+  // Handle Ctrl+C / SIGINT cleanly:
+  // - If a turn is running (even hung in an uncooperative tool), immediately fence & abort it
+  //   so the operator returns to the prompt for `/rollback` or `/quit`.
+  // - If idle at the prompt, abort the pending `rl.question()` via `promptAbort` so the REPL
+  //   breaks out of its loop, shuts down all Worker Threads, and exits cleanly with code 0.
   const onSigint = () => {
     if (activeTurn) {
       console.log("\n[aborting in-flight turn (fencing host effects, grace=300ms)...]");
       activeTurn.abort();
       return;
     }
+    if (exitRequested) return;
     exitRequested = true;
     console.log("\nShutting down...");
+    promptAbort?.abort();
     rl.close();
   };
   process.on("SIGINT", onSigint);
@@ -91,10 +97,15 @@ async function main() {
   try {
     while (!exitRequested) {
       let line: string;
+      promptAbort = new AbortController();
       try {
-        line = await rl.question(`[gen ${vessel.getActiveGenId()}] you> `);
+        line = await rl.question(`[gen ${vessel.getActiveGenId()}] you> `, {
+          signal: promptAbort.signal,
+        });
       } catch {
         break;
+      } finally {
+        promptAbort = null;
       }
       if (exitRequested) break;
       const trimmed = line.trim();
@@ -197,8 +208,11 @@ async function main() {
     }
   } finally {
     process.off("SIGINT", onSigint);
+    rl.off("SIGINT", onSigint);
+    promptAbort?.abort();
     rl.close();
     await vessel.shutdown();
+    input.pause();
   }
 }
 

@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Vessel, PROPOSE_CAP, ROOT_CAP } from "../src/runtime/vessel.ts";
 import {
   BOOTSTRAP_AGENT_CAPS,
@@ -1485,5 +1488,152 @@ test("20. Unawaited successful cap.call does not crash the Worker Thread on invo
     assert.match(second.value.reply, /Worker stays alive/);
   } finally {
     await vessel.shutdown();
+  }
+});
+
+test("21. Non-JSON tool output (BigInt & circular object) in a multi-tool group preserves valid durable transcript", async () => {
+  const bp0 = createBootstrapBlueprint();
+  bp0.modules.push({
+    id: "weird-out-mod",
+    version: 1,
+    caps: [],
+    source: `
+      export async function bigIntTool() { return { count: 42n, nested: [1n, 2n] }; }
+      export async function circularTool() {
+        const obj = { name: "loop" };
+        obj.self = obj;
+        return obj;
+      }
+    `,
+  });
+  bp0.contributions.push(
+    {
+      id: "bigint_tool",
+      protocolId: "proto:tool",
+      owner: "weird-out-mod",
+      priority: 50,
+      target: { moduleId: "weird-out-mod", version: 1, exportName: "bigIntTool" },
+    },
+    {
+      id: "circular_tool",
+      protocolId: "proto:tool",
+      owner: "weird-out-mod",
+      priority: 50,
+      target: { moduleId: "weird-out-mod", version: 1, exportName: "circularTool" },
+    },
+  );
+  const llm = bp0.modules.find(m => m.id === "mock-llm")!;
+  delete llm.filePath;
+  llm.source = `
+    export async function decide(payload) {
+      if (payload.toolHistory && payload.toolHistory.length > 0) {
+        return { kind: "reply", text: "handled " + payload.toolHistory.length + " tools" };
+      }
+      return {
+        kind: "tool_call",
+        toolCalls: [
+          { id: "c_note", toolName: "read_note", toolArgs: { path: "mission.md" } },
+          { id: "c_big", toolName: "bigint_tool", toolArgs: {} },
+          { id: "c_circ", toolName: "circular_tool", toolArgs: {} },
+        ],
+      };
+    }
+  `;
+
+  const vessel = new Vessel(bp0, {
+    initialNotes: { "mission.md": "Handle non-JSON outputs cleanly." },
+  });
+  await vessel.boot();
+
+  try {
+    const out = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "run weird tools" },
+    ).promise;
+    assert.equal(out.ok, true);
+    assert.equal(out.value.reply, "handled 3 tools");
+    assert.equal(out.value.toolHistory.length, 3);
+    assert.deepEqual(out.value.toolHistory[1].output, { count: "42n", nested: ["1n", "2n"] });
+    assert.equal(out.value.toolHistory[2].output.ok, false);
+
+    // Every tool call in the multi-tool group must have a valid JSON string result in the durable transcript
+    const transcript = vessel.log.readCell<ChatMessage[]>(1, "transcript")!;
+    assert.equal(transcript.length, 6); // user, assistant(3 calls), tool x3, assistant(reply)
+    const toolMsgs = transcript.filter(m => m.role === "tool");
+    assert.deepEqual(
+      toolMsgs.map(m => m.toolCallId),
+      ["c_note", "c_big", "c_circ"],
+    );
+    for (const tm of toolMsgs) {
+      assert.doesNotThrow(() => JSON.parse(tm.content), `Tool ${tm.toolCallId} content must be valid JSON`);
+    }
+
+    // Wire serialization succeeds cleanly for subsequent OpenAI requests
+    const wire = buildOpenAiRequestBody({
+      model: "test-model",
+      systemPrompt: "sys",
+      messages: transcript,
+      tools: buildOpenAiTools(vessel.resolveProtocol("proto:tool")),
+    });
+    const wireToolMsgs = (wire.messages as Array<Record<string, unknown>>).filter(m => m.role === "tool");
+    assert.equal(wireToolMsgs.length, 3);
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("22. demo/chat.ts exits cleanly with code 0 on idle SIGINT (Ctrl+C)", async () => {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const chatPath = join(testDir, "../demo/chat.ts");
+  const child = spawn(process.execPath, [chatPath], {
+    env: {
+      ...process.env,
+      OPENAI_API_KEY: "sk-test-idle-sigint",
+      OPENAI_MODEL: "test-model",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let stdout = "";
+  let stderr = "";
+  const ready = Promise.withResolvers<void>();
+  const exited = Promise.withResolvers<{ code: number | null; signal: NodeJS.Signals | null }>();
+
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk.toString("utf8");
+    if (stdout.includes("you>")) {
+      ready.resolve();
+    }
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString("utf8");
+  });
+  child.on("exit", (code, signal) => {
+    exited.resolve({ code, signal });
+  });
+
+  const killTimer = setTimeout(() => {
+    child.kill("SIGKILL");
+  }, 4000);
+
+  try {
+    await Promise.race([
+      ready.promise,
+      exited.promise.then(() => {
+        throw new Error(`demo/chat.ts exited before ready (stderr=${stderr})`);
+      }),
+    ]);
+
+    // Send SIGINT while idle at the prompt — must print "Shutting down..." and exit cleanly!
+    child.kill("SIGINT");
+    const result = await exited.promise;
+    assert.equal(result.code, 0, `Expected clean exit code 0, got code=${result.code}, signal=${result.signal}, stderr=${stderr}`);
+    assert.match(stdout, /Shutting down/);
+  } finally {
+    clearTimeout(killTimer);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
   }
 });

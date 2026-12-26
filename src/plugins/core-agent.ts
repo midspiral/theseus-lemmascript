@@ -40,6 +40,41 @@ function extractToolCalls(decision: LlmDecision): { calls: ToolCallRequest[]; na
   return { calls: [], nativeGroup: false };
 }
 
+/**
+ * Normalize tool outputs at the source into a guaranteed JSON-serializable value + string
+ * (handles `undefined`, `BigInt`, circular references, and throwing `toJSON()` without
+ * breaking multi-tool-call groups or crashing durable transcript / REPL rendering).
+ */
+function normalizeToolOutput(raw: unknown): { value: unknown; json: string } {
+  if (raw === undefined) {
+    return { value: null, json: "null" };
+  }
+  try {
+    const json = JSON.stringify(raw);
+    if (typeof json === "string") {
+      return { value: raw, json };
+    }
+  } catch {
+    // Fall through for BigInt, circular structures, or throwing toJSON()
+  }
+  try {
+    const safeJson = JSON.stringify(raw, (_key, val) =>
+      typeof val === "bigint" ? `${val.toString()}n` : val,
+    );
+    if (typeof safeJson === "string") {
+      return { value: JSON.parse(safeJson), json: safeJson };
+    }
+  } catch {
+    // Circular structure or throwing toJSON()
+  }
+  const fallback = {
+    ok: false,
+    error: "Tool returned non-JSON-serializable output",
+    preview: String(raw),
+  };
+  return { value: fallback, json: JSON.stringify(fallback) };
+}
+
 export async function runTurn(
   payload: { sessionId: number; userMessage: string },
   cap: PluginCapProxy,
@@ -67,10 +102,12 @@ export async function runTurn(
   }
 
   let messages: ChatMessage[] = ctxState.messages;
+  // Snapshot of the most recent complete message history (never mid-tool-call group).
+  let lastCompleteMessages: ChatMessage[] = messages;
   const hookTrace: string[] = ctxState.hookTrace ?? [];
   let lastToolResult: { toolName: string; output: unknown } | null = null;
   const toolHistory: Array<{ toolName: string; output: unknown }> = [];
-  let completedTools = 0;
+  let completedToolGroups = 0;
 
   // 2. Ask the active `proto:llm` provider for a decision (up to 6 tool rounds).
   try {
@@ -83,20 +120,18 @@ export async function runTurn(
 
       const { calls, nativeGroup } = extractToolCalls(decision);
       if (calls.length > 0) {
+        const groupMsgs: ChatMessage[] = [];
         if (nativeGroup) {
-          messages = [
-            ...messages,
-            {
-              role: "assistant",
-              content: decision.text ?? "",
-              toolCalls: calls.map((c, idx) => ({
-                id: c.id ?? `call_${round}_${idx}`,
-                toolName: c.toolName,
-                toolArgs: c.toolArgs ?? {},
-              })),
-              genId: cap.genId,
-            },
-          ];
+          groupMsgs.push({
+            role: "assistant",
+            content: decision.text ?? "",
+            toolCalls: calls.map((c, idx) => ({
+              id: c.id ?? `call_${round}_${idx}`,
+              toolName: c.toolName,
+              toolArgs: c.toolArgs ?? {},
+            })),
+            genId: cap.genId,
+          });
         }
 
         for (let idx = 0; idx < calls.length; idx++) {
@@ -118,23 +153,22 @@ export async function runTurn(
             };
           }
 
-          // Normalize `undefined` tool output at the source so durable transcript & REPL always hold valid JSON.
-          const toolOut = rawOut === undefined ? null : rawOut;
-          const serializedOut = JSON.stringify(toolOut) ?? "null";
+          const { value: toolOut, json: serializedOut } = normalizeToolOutput(rawOut);
           lastToolResult = { toolName: req.toolName, output: toolOut };
           toolHistory.push(lastToolResult);
-          completedTools += 1;
-          messages = [
-            ...messages,
-            {
-              role: "tool",
-              toolName: req.toolName,
-              ...(callId ? { toolCallId: callId } : {}),
-              content: serializedOut,
-              genId: cap.genId,
-            },
-          ];
+          groupMsgs.push({
+            role: "tool",
+            toolName: req.toolName,
+            ...(callId ? { toolCallId: callId } : {}),
+            content: serializedOut,
+            genId: cap.genId,
+          });
         }
+
+        // Only advance `lastCompleteMessages` once ALL tool calls in the group have results.
+        messages = [...messages, ...groupMsgs];
+        lastCompleteMessages = messages;
+        completedToolGroups += 1;
         continue;
       }
 
@@ -156,12 +190,12 @@ export async function runTurn(
 
     throw new Error("core-agent exceeded max tool rounds");
   } catch (err) {
-    // Partial-success durability: if a live, non-aborted turn already completed one or more tools
-    // (e.g. `propose_evolution` committed G1, then the follow-up LLM request failed with HTTP 503),
-    // checkpoint the user + completed tool messages without ever writing after cancellation/fencing.
-    if (!cap.isShadow && !cap.signal.aborted && completedTools > 0) {
+    // Partial-success durability: checkpoint only complete tool-call groups when a live,
+    // non-aborted turn fails after executing tools (never writes after cancellation/fencing,
+    // and never persists a half-completed multi-tool-call group).
+    if (!cap.isShadow && !cap.signal.aborted && completedToolGroups > 0) {
       try {
-        await cap.call("cell.set", { sessionId, cellName: "transcript", value: messages });
+        await cap.call("cell.set", { sessionId, cellName: "transcript", value: lastCompleteMessages });
       } catch {
         // Host fence or cell error must not mask the original turn failure.
       }
