@@ -2,7 +2,7 @@
 
 [![Verify](https://github.com/midspiral/theseus-lemmascript/actions/workflows/verify.yml/badge.svg)](https://github.com/midspiral/theseus-lemmascript/actions/workflows/verify.yml)
 
-A **Ship-of-Theseus** self-modifying, hot-swappable, open-protocol agent harness whose control-plane kernel is verified in-place with [**LemmaScript**](https://github.com/midspiral/LemmaScript) (Dafny) and [**`lemmascript-quint`**](https://github.com/midspiral/lemmascript-quint) (Quint + TLC + `mutate` + live `runQuintMBT`).
+A **Ship-of-Theseus** self-modifying, hot-swappable, open-protocol agent harness whose control-plane kernel is verified in-place with [**LemmaScript**](https://github.com/midspiral/LemmaScript) (Dafny) and [**`lemmascript-quint`**](https://github.com/midspiral/lemmascript-quint) (Quint + TLC + `mutate` + live `runQuintMBT`). More broadly, it is a laboratory for **reasonable reflection**—exploring how a live system can modify its own behavior while preserving mechanically checked invariants, and what additional evidence should govern the admission and reversal of modifications.
 
 ## Try the Demo in 5 Seconds (Node 24 Only)
 
