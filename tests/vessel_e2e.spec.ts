@@ -1637,3 +1637,169 @@ test("22. demo/chat.ts exits cleanly with code 0 on idle SIGINT (Ctrl+C)", async
     }
   }
 });
+
+test("23. Nested tool racing evolve.propose against its own deadline cannot commit after returning early or outer abort", async () => {
+  const bp0 = createBootstrapBlueprint();
+  const shadowEntered = Promise.withResolvers<number>();
+  const shadowRelease = Promise.withResolvers<void>();
+
+  bp0.modules.push({
+    id: "race-evo-mod",
+    version: 1,
+    caps: [...BOOTSTRAP_AGENT_CAPS],
+    source: `
+      const earlyExit = Promise.withResolvers();
+      const racedDone = Promise.withResolvers();
+      export function triggerEarlyExit() { earlyExit.resolve(); return true; }
+      export function waitRacedDone() { return racedDone.promise; }
+      export async function raceEvolve(_payload, cap) {
+        const current = await cap.call("blueprint.get");
+        // Deterministically race evolve.propose against earlyExit while host shadow is still pending!
+        await Promise.race([
+          cap.call("evolve.propose", { blueprint: current }),
+          earlyExit.promise,
+        ]);
+        return { earlyReturn: true };
+      }
+      export async function outerCaller(_payload, cap) {
+        await cap.call("protocol.invoke", {
+          protocolId: "proto:tool",
+          contribId: "race_evolve",
+          sessionId: 1,
+          payload: {},
+        });
+        racedDone.resolve(true);
+        // Stay running until outer turn is aborted
+        await new Promise(() => {});
+      }
+    `,
+  });
+  bp0.contributions.push(
+    {
+      id: "race_evolve",
+      protocolId: "proto:tool",
+      owner: "race-evo-mod",
+      priority: 50,
+      target: { moduleId: "race-evo-mod", version: 1, exportName: "raceEvolve" },
+    },
+    {
+      id: "outer_caller",
+      protocolId: "proto:tool",
+      owner: "race-evo-mod",
+      priority: 50,
+      target: { moduleId: "race-evo-mod", version: 1, exportName: "outerCaller" },
+    },
+  );
+
+  const vessel = new Vessel(bp0, {
+    abortGraceMs: 100,
+    shadowRunner: async (_host, candidateGenId) => {
+      shadowEntered.resolve(candidateGenId);
+      await shadowRelease.promise;
+      return { ok: true };
+    },
+  });
+  await vessel.boot();
+
+  try {
+    const outer = vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "race-evo-mod", exportName: "outerCaller" },
+      {},
+    );
+
+    const candId = await shadowEntered.promise;
+    assert.equal(candId, 1);
+
+    // Deterministically trigger the nested `raceEvolve` tool's early exit while `shadowRunner` is paused!
+    await vessel.invokeInGeneration(0, 1, { moduleId: "race-evo-mod", exportName: "triggerEarlyExit" }, {}, 2000);
+    await vessel.invokeInGeneration(0, 1, { moduleId: "race-evo-mod", exportName: "waitRacedDone" }, {}, 2000);
+
+    // Abort the outer turn, then release the shadow runner returning `{ ok: true }`
+    outer.abort();
+    const out = await outer.promise;
+    assert.equal(out.ok, false);
+    assert.equal(out.aborted, true);
+
+    shadowRelease.resolve();
+    for (let i = 0; i < 50 && vessel.getSwapPhase().tag !== "idle"; i++) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+
+    assert.equal(vessel.getActiveGenId(), 0, "Raced evolve.propose must NEVER commit after nested tool settled / outer aborted");
+    assert.equal(vessel.getSwapPhase().tag, "idle");
+    assert.equal(vessel.workers.isAlive(candId), false);
+  } finally {
+    await vessel.shutdown();
+  }
+});
+
+test("24. Cancelling an invocation with an unawaited cap.call does not crash the Worker Thread", async () => {
+  const bp0 = createBootstrapBlueprint();
+  bp0.modules.push({
+    id: "cancel-unawaited-mod",
+    version: 1,
+    caps: ["cap:fs-read"],
+    source: `
+      const started = Promise.withResolvers();
+      export function waitStarted() { return started.promise; }
+      export async function hangWithUnawaitedCap(_payload, cap) {
+        // Fire-and-forget cap.call (NO await, NO .catch) while pending across cancellation!
+        cap.call("protocol.invoke", {
+          protocolId: "proto:tool",
+          contribId: "slow_analyze",
+          sessionId: 1,
+          payload: { delayMs: 5000 },
+        });
+        started.resolve(true);
+        await new Promise(() => {});
+      }
+    `,
+  });
+  bp0.contributions.push({
+    id: "hang_unawaited_cap",
+    protocolId: "proto:tool",
+    owner: "cancel-unawaited-mod",
+    priority: 50,
+    target: { moduleId: "cancel-unawaited-mod", version: 1, exportName: "hangWithUnawaitedCap" },
+  });
+
+  const vessel = new Vessel(bp0, {
+    abortGraceMs: 100,
+    initialNotes: { "mission.md": "Worker survived cancellation." },
+  });
+  await vessel.boot();
+
+  try {
+    const turn = vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "cancel-unawaited-mod", exportName: "hangWithUnawaitedCap" },
+      {},
+    );
+    await vessel.invokeInGeneration(0, 1, { moduleId: "cancel-unawaited-mod", exportName: "waitStarted" }, {}, 2000);
+
+    // Abort while the unawaited cap.call is still pending inside the Worker
+    turn.abort();
+    const out = await turn.promise;
+    assert.equal(out.ok, false);
+    assert.equal(out.aborted, true);
+
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(
+      vessel.workers.isAlive(0),
+      true,
+      "Cancelling an unawaited cap.call must not trigger an unhandled rejection crashing the Worker",
+    );
+
+    // Verify Gen 0 Worker still serves subsequent turns cleanly
+    const next = await vessel.launchPinnedStep<any>(
+      1,
+      { moduleId: "core-agent", exportName: "runTurn" },
+      { sessionId: 1, userMessage: "read mission.md" },
+    ).promise;
+    assert.equal(next.ok, true);
+    assert.match(next.value.reply, /Worker survived cancellation/);
+  } finally {
+    await vessel.shutdown();
+  }
+});

@@ -56,8 +56,6 @@ interface WorkerSlot {
   worker: Worker;
   terminated: boolean;
   pending: Map<number, PendingInvocation>;
-  /** Permanently records every fenced/cancelled invokeId on this Worker so late cap_reqs are rejected. */
-  fencedInvokes: Set<number>;
 }
 
 /**
@@ -119,7 +117,6 @@ export class WorkerThreadRuntime {
       worker,
       terminated: false,
       pending: new Map(),
-      fencedInvokes: new Set(),
     };
     this.slots.set(genId, slot);
 
@@ -150,8 +147,9 @@ export class WorkerThreadRuntime {
         if (msg.type === "cap_req") {
           const invokeId = msg.req.invokeId;
           const inv = slot.pending.get(invokeId);
-          // Immediate fence check: reject any cap_req from a fenced, cancelled, or unknown invocation.
-          if (!inv || inv.fenced || inv.settled || slot.fencedInvokes.has(invokeId)) {
+          // Immediate fail-closed fence check: any cancelled, settled, or unknown invokeId is rejected
+          // without retaining completed IDs in memory.
+          if (!inv || inv.fenced || inv.settled) {
             if (!slot.terminated) {
               worker.postMessage({
                 type: "cap_res",
@@ -257,11 +255,7 @@ export class WorkerThreadRuntime {
 
   isInvocationFenced(invokeId: number): boolean {
     const inv = this.invocations.get(invokeId);
-    if (inv) return inv.fenced;
-    for (const slot of this.slots.values()) {
-      if (slot.fencedInvokes.has(invokeId)) return true;
-    }
-    return false;
+    return !inv || inv.fenced || inv.settled;
   }
 
   /** Invoke a symbolic export `{ moduleId, exportName }` inside `genId`'s Worker Thread. */
@@ -297,7 +291,6 @@ export class WorkerThreadRuntime {
     if (params.parentInvokeId !== undefined) {
       const parent = this.invocations.get(params.parentInvokeId);
       if (!parent || parent.fenced || parent.settled) {
-        slot.fencedInvokes.add(invokeId);
         return {
           invokeId,
           genId,
@@ -388,9 +381,6 @@ export class WorkerThreadRuntime {
     }
 
     const slot = this.slots.get(entry.genId);
-    if (slot) {
-      slot.fencedInvokes.add(invokeId);
-    }
 
     // Recurse immediately over all nested child invocations before awaiting anything.
     for (const childId of [...entry.children]) {
@@ -431,15 +421,17 @@ export class WorkerThreadRuntime {
       entry.graceTimer = undefined;
     }
     const slot = this.slots.get(entry.genId);
-    // Structured concurrency: when a parent invocation settles (including early exit via Promise.race),
-    // immediately fence and cancel all outstanding descendant invocations so no orphan child can outlive
-    // its parent, survive cancellation/timeout, or leak shadow work past promotion.
+    // Structured concurrency: when an invocation settles (including early exit via Promise.race),
+    // abort its host AbortSignal (unwinding any raced in-flight host ops like `evolve.propose`)
+    // AND immediately fence & cancel all outstanding descendant invocations.
     const childReason = entry.fenced ? entry.abortReason : "Parent invocation ended";
+    if (!entry.hostAbort.signal.aborted) {
+      entry.hostAbort.abort(new Error(childReason));
+    }
     for (const childId of [...entry.children]) {
       this.cancelInvocationTree(childId, childReason);
     }
     entry.children.clear();
-    slot?.fencedInvokes.add(entry.invokeId);
     slot?.pending.delete(entry.invokeId);
     this.invocations.delete(entry.invokeId);
     if (entry.parentInvokeId !== undefined) {
@@ -480,7 +472,6 @@ export class WorkerThreadRuntime {
   private failAllPending(slot: WorkerSlot, reason: string): void {
     for (const entry of [...slot.pending.values()]) {
       entry.fenced = true;
-      slot.fencedInvokes.add(entry.invokeId);
       if (!entry.hostAbort.signal.aborted) {
         entry.hostAbort.abort(new Error(reason));
       }

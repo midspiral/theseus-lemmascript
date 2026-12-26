@@ -7,6 +7,26 @@ if (!parentPort) {
 
 const { genId, isShadow, modules, requiredExports } = workerData;
 
+/**
+ * Tag errors originating from cancelled/fenced `cap.call(...)` promises so an unawaited
+ * fire-and-forget `cap.call` rejected on cancellation cannot crash the entire Worker Thread,
+ * while genuine unhandled plugin bugs still surface normally.
+ */
+const CAP_CANCELLED_TAG = Symbol("theseus.cap.cancelled");
+
+function makeCancelledCapError(message) {
+  const err = new Error(message);
+  err[CAP_CANCELLED_TAG] = true;
+  return err;
+}
+
+process.on("unhandledRejection", (reason) => {
+  if (reason && typeof reason === "object" && reason[CAP_CANCELLED_TAG] === true) {
+    return;
+  }
+  throw reason;
+});
+
 /** @type {Map<string, Record<string, Function>>} */
 const loadedModules = new Map();
 
@@ -21,7 +41,7 @@ function rejectPendingCapsForInvoke(invokeId, reason) {
   for (const [callId, entry] of pendingCaps.entries()) {
     if (entry.invokeId === invokeId) {
       pendingCaps.delete(callId);
-      entry.reject(new Error(reason));
+      entry.reject(makeCancelledCapError(reason));
     }
   }
 }
@@ -48,7 +68,7 @@ function makeCapProxy(moduleId, sessionId, invokeId, invokeIsShadow, signal) {
     signal,
     call(op, args = {}) {
       if (signal.aborted) {
-        return Promise.reject(new Error("Step aborted"));
+        return Promise.reject(makeCancelledCapError("Step aborted"));
       }
       const callId = nextCapCallId++;
       return new Promise((resolve, reject) => {
@@ -111,7 +131,10 @@ parentPort.on("message", async (msg) => {
     if (msg.res.ok) {
       pending.resolve(msg.res.value);
     } else {
-      pending.reject(new Error(msg.res.error ?? "Capability call failed"));
+      const ctrl = activeAborts.get(pending.invokeId);
+      const errText = msg.res.error ?? "Capability call failed";
+      const isCancelled = !ctrl || ctrl.signal.aborted || errText.includes("aborted/fenced");
+      pending.reject(isCancelled ? makeCancelledCapError(errText) : new Error(errText));
     }
     return;
   }
