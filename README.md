@@ -1,5 +1,7 @@
 # `theseus-lemmascript`
 
+[![Verify](https://github.com/midspiral/theseus-lemmascript/actions/workflows/verify.yml/badge.svg)](https://github.com/midspiral/theseus-lemmascript/actions/workflows/verify.yml)
+
 A **Ship-of-Theseus** self-modifying, hot-swappable, open-protocol agent harness whose control-plane kernel is verified in-place with [**LemmaScript**](https://github.com/midspiral/LemmaScript) (Dafny) and [**`lemmascript-quint`**](https://github.com/midspiral/lemmascript-quint) (Quint + TLC + `mutate` + live `runQuintMBT`).
 
 See **[TUTORIAL.md](TUTORIAL.md)** for a complete user guide and under-the-hood walkthrough.
