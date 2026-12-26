@@ -1,0 +1,18 @@
+{
+  "name": "theseus-lemmascript",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Ship-of-Theseus self-modifying, hot-swappable, open-protocol agent harness verified with LemmaScript and lemmascript-quint",
+  "scripts": {
+    "typecheck": "node ../LemmaScript/node_modules/typescript/bin/tsc --noEmit",
+    "verify:dafny": "node scripts/verify.mjs dafny",
+    "verify:quint": "node scripts/verify.mjs quint",
+    "verify:tlc": "node scripts/verify.mjs tlc",
+    "verify:mutate": "node scripts/verify.mjs mutate",
+    "test:mbt": "node scripts/verify.mjs mbt",
+    "test:e2e": "node --test tests/vessel_e2e.spec.ts",
+    "demo": "node demo/run-demo.ts",
+    "verify": "node scripts/verify.mjs all"
+  }
+}

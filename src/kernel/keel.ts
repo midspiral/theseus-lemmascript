@@ -1,0 +1,232 @@
+//@ backend dafny
+
+/**
+ * Ship-of-Theseus microkernel ("keel"):
+ * Generational swap lifecycle, monotone capability admission,
+ * unbrickable rollback anchor, and RCU 2-version step pinning.
+ *
+ * Verified unbounded in LemmaScript (Dafny) and lowered directly into
+ * `src/kernel/keel.contracts.qnt` by `lemmascript-quint`.
+ */
+
+export type SwapPhase =
+  | { tag: "idle" }
+  | { tag: "staged"; candidateId: number }
+  | { tag: "shadow"; candidateId: number };
+
+export type StepStatus = "running" | "aborting";
+
+export interface InFlightStep {
+  stepId: number;
+  sessionId: number;
+  genId: number;
+  status: StepStatus;
+}
+
+export interface GenRecord {
+  genId: number;
+  /** Parent generation ID, or -1 for the bootstrap generation (gen 0). */
+  parentId: number;
+  wellFormed: boolean;
+  capsSafe: boolean;
+  shadowPassed: boolean;
+  committed: boolean;
+  terminated: boolean;
+}
+
+/** Count in-flight steps currently pinned to `genId`. */
+export function countPinnedSteps(steps: InFlightStep[], genId: number): number {
+  //@ verify
+  //@ ensures \result >= 0
+  //@ ensures \result <= steps.length
+  //@ ensures (\result === 0) <==> forall(i, 0 <= i && i < steps.length ==> steps[i].genId !== genId)
+  if (steps.length === 0) return 0;
+  return (steps[0].genId === genId ? 1 : 0) + countPinnedSteps(steps.slice(1), genId);
+}
+
+/** Count in-flight steps belonging to `sessionId`. */
+export function countSessionSteps(steps: InFlightStep[], sessionId: number): number {
+  //@ verify
+  //@ ensures \result >= 0
+  //@ ensures \result <= steps.length
+  //@ ensures (\result === 0) <==> forall(i, 0 <= i && i < steps.length ==> steps[i].sessionId !== sessionId)
+  if (steps.length === 0) return 0;
+  return (steps[0].sessionId === sessionId ? 1 : 0) + countSessionSteps(steps.slice(1), sessionId);
+}
+
+/** Mark the step matching `stepId` as aborting without altering step pinning or identities. */
+export function markStepAborting(steps: InFlightStep[], stepId: number): InFlightStep[] {
+  //@ verify
+  //@ ensures \result.length === steps.length
+  //@ ensures forall(i, 0 <= i && i < steps.length ==> \result[i].stepId === steps[i].stepId && \result[i].sessionId === steps[i].sessionId && \result[i].genId === steps[i].genId)
+  //@ ensures forall(i, 0 <= i && i < steps.length ==> \result[i].status === (steps[i].stepId === stepId ? "aborting" : steps[i].status))
+  if (steps.length === 0) return [];
+  const h = steps[0];
+  const rest = markStepAborting(steps.slice(1), stepId);
+  if (h.stepId === stepId) {
+    return [{ ...h, status: "aborting" }, ...rest];
+  }
+  return [h, ...rest];
+}
+
+/** Remove the completed/aborted step `stepId` from the in-flight table. */
+export function removeStep(steps: InFlightStep[], stepId: number): InFlightStep[] {
+  //@ verify
+  //@ ensures \result.length <= steps.length
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> \result[i].stepId !== stepId)
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> steps.includes(\result[i]))
+  //@ ensures forall(i, 0 <= i && i < steps.length && steps[i].stepId !== stepId ==> \result.includes(steps[i]))
+  if (steps.length === 0) return [];
+  const h = steps[0];
+  const rest = removeStep(steps.slice(1), stepId);
+  if (h.stepId === stepId) return rest;
+  return [h, ...rest];
+}
+
+/**
+ * Monotone capability non-escalation check for non-root self-modification proposals:
+ * - proposer must hold `proposeCap`;
+ * - candidate may never hold the protected control-plane `rootCap`;
+ * - every capability requested for the candidate must already be held by the proposer.
+ */
+export function canProposeCaps(
+  proposerCaps: Set<string>,
+  requestedCaps: Set<string>,
+  proposeCap: string,
+  rootCap: string,
+): boolean {
+  //@ verify
+  //@ ensures \result === (proposerCaps.has(proposeCap) && !requestedCaps.has(rootCap) && forall(c, requestedCaps.has(c) ==> proposerCaps.has(c)))
+  if (!proposerCaps.has(proposeCap)) return false;
+  if (requestedCaps.has(rootCap)) return false;
+  for (const c of requestedCaps) {
+    if (!proposerCaps.has(c)) return false;
+  }
+  return true;
+}
+
+/** Authorization predicate for invoking a capability-gated operation or protocol. */
+export function canAuthorize(callerCaps: Set<string>, requiredCap: string): boolean {
+  //@ verify
+  //@ ensures \result === (requiredCap === "" || callerCaps.has(requiredCap))
+  return requiredCap === "" || callerCaps.has(requiredCap);
+}
+
+/** Admission guard for staging a new candidate generation. */
+export function canStageGeneration(
+  swap: SwapPhase,
+  proposerAllowed: boolean,
+  wellFormed: boolean,
+  capsSafe: boolean,
+): boolean {
+  //@ verify
+  //@ ensures \result === (swap.tag === "idle" && proposerAllowed && wellFormed && capsSafe)
+  return swap.tag === "idle" && proposerAllowed && wellFormed && capsSafe;
+}
+
+/** Guard for starting shadow replay / verification on the staged candidate. */
+export function canBeginShadow(swap: SwapPhase, candidateId: number): boolean {
+  //@ verify
+  //@ ensures \result === (swap.tag === "staged" && swap.candidateId === candidateId)
+  return swap.tag === "staged" && swap.candidateId === candidateId;
+}
+
+/**
+ * Admission guard for atomically flipping the active generation to `candidate`.
+ * Requires shadow verification to have passed, static well-formedness and
+ * capability safety to hold, and `candidate` to be fresh (uncommitted & alive).
+ */
+export function canCommitGeneration(swap: SwapPhase, candidate: GenRecord): boolean {
+  //@ verify
+  //@ ensures \result === (swap.tag === "shadow" && swap.candidateId === candidate.genId && candidate.wellFormed && candidate.capsSafe && candidate.shadowPassed && !candidate.committed && !candidate.terminated)
+  return (
+    swap.tag === "shadow" &&
+    swap.candidateId === candidate.genId &&
+    candidate.wellFormed &&
+    candidate.capsSafe &&
+    candidate.shadowPassed &&
+    !candidate.committed &&
+    !candidate.terminated
+  );
+}
+
+/** Guard for aborting an in-progress staged or shadow swap. */
+export function canAbortSwap(swap: SwapPhase): boolean {
+  //@ verify
+  //@ ensures \result === (swap.tag !== "idle")
+  return swap.tag !== "idle";
+}
+
+/**
+ * Guard for rolling back from `activeGen` to the live rollback anchor `targetGen`.
+ * Only allowed when no swap is in flight and `targetGen` is the designated live anchor.
+ */
+export function canRollback(
+  swap: SwapPhase,
+  activeGen: GenRecord,
+  targetGen: GenRecord,
+  rollbackGenId: number,
+): boolean {
+  //@ verify
+  //@ ensures \result === (swap.tag === "idle" && activeGen.genId !== targetGen.genId && targetGen.genId === rollbackGenId && rollbackGenId >= 0 && targetGen.committed && !targetGen.terminated && targetGen.wellFormed && targetGen.capsSafe)
+  return (
+    swap.tag === "idle" &&
+    activeGen.genId !== targetGen.genId &&
+    targetGen.genId === rollbackGenId &&
+    rollbackGenId >= 0 &&
+    targetGen.committed &&
+    !targetGen.terminated &&
+    targetGen.wellFormed &&
+    targetGen.capsSafe
+  );
+}
+
+/**
+ * Compute the next rollback anchor after rolling back onto `newActive`:
+ * - Gen 0 (the bootstrap keel) has no rollback target (-1).
+ * - Otherwise, prefer `newActive.parentId` if still alive; fall back to Gen 0
+ *   (the permanent unbrickable bootstrap keel) if intermediate ancestors were reclaimed.
+ */
+export function nextRollbackAnchor(newActive: GenRecord, parentAlive: boolean): number {
+  //@ verify
+  //@ ensures \result === (newActive.genId === 0 ? -1 : (newActive.parentId >= 0 && parentAlive ? newActive.parentId : 0))
+  if (newActive.genId === 0) return -1;
+  if (newActive.parentId >= 0 && parentAlive) return newActive.parentId;
+  return 0;
+}
+
+/** Guard for pinning a new agent effect step onto `activeGen`. */
+export function canStartStep(activeGen: GenRecord): boolean {
+  //@ verify
+  //@ ensures \result === (activeGen.committed && !activeGen.terminated && activeGen.wellFormed && activeGen.capsSafe)
+  return activeGen.committed && !activeGen.terminated && activeGen.wellFormed && activeGen.capsSafe;
+}
+
+/**
+ * RCU 2-version reclamation guard:
+ * A generation's worker isolate may be terminated iff it is:
+ *  1. not already terminated,
+ *  2. not the permanent bootstrap keel (gen 0),
+ *  3. not the active generation,
+ *  4. not the current rollback anchor (`rollbackGenId`),
+ *  5. not the currently staged/shadow candidate, and
+ *  6. referenced by zero pinned in-flight steps.
+ */
+export function canTerminateGeneration(
+  g: GenRecord,
+  activeGenId: number,
+  rollbackGenId: number,
+  swap: SwapPhase,
+  steps: InFlightStep[],
+): boolean {
+  //@ verify
+  //@ ensures \result === (!g.terminated && g.genId !== 0 && g.genId !== activeGenId && g.genId !== rollbackGenId && (swap.tag === "idle" || swap.candidateId !== g.genId) && countPinnedSteps(steps, g.genId) === 0)
+  return (
+    !g.terminated &&
+    g.genId !== 0 &&
+    g.genId !== activeGenId &&
+    g.genId !== rollbackGenId &&
+    (swap.tag === "idle" || swap.candidateId !== g.genId) &&
+    countPinnedSteps(steps, g.genId) === 0
+  );
+}

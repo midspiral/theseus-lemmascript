@@ -1,0 +1,386 @@
+// Multi-actor concurrent protocol specification for Theseus ("keel").
+// Imports verified contracts directly from `src/kernel/keel.ts` via `keel.contracts.qnt`.
+module keel {
+  import keel_contracts.* from "../src/kernel/keel.contracts"
+
+  pure val PROPOSE_CAP = "cap:propose-gen"
+  pure val ROOT_CAP = "cap:root"
+  pure val MAX_GENS = 4       // Gen 0 (bootstrap) + up to 3 evolved generations (1, 2, 3)
+  pure val MAX_STEPS = 3      // Up to 3 steps per trace (enough for concurrent 2-version pinning)
+  pure val SESSIONS = Set(1, 2)
+
+  // Finite capability profiles exercising: authorized non-root proposer vs unauthorized proposer,
+  // and attenuated subset vs horizontal escalation vs root escalation.
+  pure val PROPOSER_PROFILES = Set(
+    Set("cap:propose-gen", "cap:fs-read"),
+    Set("cap:fs-read"),
+  )
+  pure val REQUESTED_PROFILES = Set(
+    Set("cap:fs-read"),
+    Set("cap:fs-read", "cap:fs-write"),
+    Set("cap:fs-read", "cap:root"),
+  )
+
+  var gens: int -> GenRecord
+  var nextGenId: int
+  var activeGenId: int
+  var rollbackGenId: int
+  var swap: SwapPhase
+  var steps: List[InFlightStep]
+  var nextStepId: int
+  var logLen: int
+
+  // Ghost safety-oracle flags (always false under sound contracts; tripped by contract mutations / bugs)
+  var badTransition: bool
+
+  pure def bootstrapGen: GenRecord = {
+    genId: 0,
+    parentId: -1,
+    wellFormed: true,
+    capsSafe: true,
+    shadowPassed: true,
+    committed: true,
+    terminated: false,
+  }
+
+  pure def removeStepList(xs: List[InFlightStep], sid: int): List[InFlightStep] =
+    xs.foldl([], (acc, s) => if (s.stepId == sid) acc else acc.append(s))
+
+  action init: bool = all {
+    gens' = Map(0 -> bootstrapGen),
+    nextGenId' = 1,
+    activeGenId' = 0,
+    rollbackGenId' = -1,
+    swap' = Idle,
+    steps' = [],
+    nextStepId' = 1,
+    logLen' = 0,
+    badTransition' = false,
+  }
+
+  // 1. Stage a new candidate generation (with nondeterministic proposer caps, requested caps, wellFormedness)
+  action stageGeneration: bool = {
+    nondet proposerCaps = PROPOSER_PROFILES.oneOf()
+    nondet requestedCaps = REQUESTED_PROFILES.oneOf()
+    nondet wellFormed = Set(true, false).oneOf()
+    nondet capsSafe = canProposeCaps_valid(proposerCaps, requestedCaps, PROPOSE_CAP, ROOT_CAP).oneOf()
+    val proposerAllowed = PROPOSE_CAP.in(proposerCaps)
+    nondet allowed = canStageGeneration_valid(swap, proposerAllowed, wellFormed, capsSafe).oneOf()
+    val expectedCapsSafe =
+      PROPOSE_CAP.in(proposerCaps) and
+      not(ROOT_CAP.in(requestedCaps)) and
+      requestedCaps.forall(c => c.in(proposerCaps))
+    val trulySafe =
+      SwapPhase_is_idle(swap) and proposerAllowed and wellFormed and expectedCapsSafe
+    all {
+      nextGenId < MAX_GENS,
+      allowed,
+      val newGen: GenRecord = {
+        genId: nextGenId,
+        parentId: activeGenId,
+        wellFormed: wellFormed,
+        capsSafe: expectedCapsSafe,
+        shadowPassed: false,
+        committed: false,
+        terminated: false,
+      }
+      all {
+        gens' = gens.put(nextGenId, newGen),
+        nextGenId' = nextGenId + 1,
+        activeGenId' = activeGenId,
+        rollbackGenId' = rollbackGenId,
+        swap' = Staged({ candidateId: nextGenId }),
+        steps' = steps,
+        nextStepId' = nextStepId,
+        logLen' = logLen + 1,
+        badTransition' = badTransition or not(trulySafe),
+      }
+    }
+  }
+
+  // 2. Begin shadow replay / verification on a staged generation
+  action beginShadow: bool = {
+    nondet candId = gens.keys().oneOf()
+    nondet allowed = canBeginShadow_valid(swap, candId).oneOf()
+    val trulyAllowed = SwapPhase_is_staged(swap) and (SwapPhase_candidateId(swap) == candId)
+    all {
+      allowed,
+      gens' = gens,
+      nextGenId' = nextGenId,
+      activeGenId' = activeGenId,
+      rollbackGenId' = rollbackGenId,
+      swap' = Shadow({ candidateId: candId }),
+      steps' = steps,
+      nextStepId' = nextStepId,
+      logLen' = logLen,
+      badTransition' = badTransition or not(trulyAllowed),
+    }
+  }
+
+  // 3. Shadow verification succeeds for the candidate in shadow phase
+  action shadowPass: bool = {
+    val candId = SwapPhase_candidateId(swap)
+    all {
+      SwapPhase_is_shadow(swap),
+      candId.in(gens.keys()),
+      not(gens.get(candId).shadowPassed),
+      not(gens.get(candId).terminated),
+      gens' = gens.put(candId, { ...gens.get(candId), shadowPassed: true }),
+      nextGenId' = nextGenId,
+      activeGenId' = activeGenId,
+      rollbackGenId' = rollbackGenId,
+      swap' = swap,
+      steps' = steps,
+      nextStepId' = nextStepId,
+      logLen' = logLen + 1,
+      badTransition' = badTransition,
+    }
+  }
+
+  // 4. Atomically commit the shadow-verified candidate generation (2-version coexistence starts!)
+  action commitGeneration: bool = {
+    nondet candId = gens.keys().oneOf()
+    val cand = gens.get(candId)
+    nondet allowed = canCommitGeneration_valid(swap, cand).oneOf()
+    val trulyAllowed =
+      SwapPhase_is_shadow(swap) and
+      (SwapPhase_candidateId(swap) == cand.genId) and
+      cand.wellFormed and
+      cand.capsSafe and
+      cand.shadowPassed and
+      not(cand.committed) and
+      not(cand.terminated)
+    all {
+      allowed,
+      gens' = gens.put(candId, { ...cand, committed: true }),
+      nextGenId' = nextGenId,
+      activeGenId' = candId,
+      rollbackGenId' = activeGenId,
+      swap' = Idle,
+      steps' = steps,
+      nextStepId' = nextStepId,
+      logLen' = logLen + 1,
+      badTransition' = badTransition or not(trulyAllowed),
+    }
+  }
+
+  // 5. Abort a staged or shadow swap (e.g. shadow failure / timeout / crash)
+  action abortSwap: bool = {
+    nondet allowed = canAbortSwap_valid(swap).oneOf()
+    val trulyAllowed = not(SwapPhase_is_idle(swap))
+    all {
+      allowed,
+      gens' = gens,
+      nextGenId' = nextGenId,
+      activeGenId' = activeGenId,
+      rollbackGenId' = rollbackGenId,
+      swap' = Idle,
+      steps' = steps,
+      nextStepId' = nextStepId,
+      logLen' = logLen + 1,
+      badTransition' = badTransition or not(trulyAllowed),
+    }
+  }
+
+  // 6. Unbrickable rollback to the live rollback anchor (falling back to bootstrap keel gen 0 after intermediate reclamation)
+  action rollbackGeneration: bool = {
+    nondet targetId = gens.keys().oneOf()
+    val activeGen = gens.get(activeGenId)
+    val targetGen = gens.get(targetId)
+    nondet allowed = canRollback_valid(swap, activeGen, targetGen, rollbackGenId).oneOf()
+    val parentAlive = targetGen.parentId.in(gens.keys()) and not(gens.get(targetGen.parentId).terminated)
+    val nextRb = nextRollbackAnchor(targetGen, parentAlive)
+    val trulyAllowed =
+      SwapPhase_is_idle(swap) and
+      (activeGen.genId != targetGen.genId) and
+      (targetGen.genId == rollbackGenId) and
+      (rollbackGenId >= 0) and
+      targetGen.committed and
+      not(targetGen.terminated) and
+      targetGen.wellFormed and
+      targetGen.capsSafe
+    all {
+      allowed,
+      gens' = gens,
+      nextGenId' = nextGenId,
+      activeGenId' = targetId,
+      rollbackGenId' = nextRb,
+      swap' = Idle,
+      steps' = steps,
+      nextStepId' = nextStepId,
+      logLen' = logLen + 1,
+      badTransition' = badTransition or not(trulyAllowed),
+    }
+  }
+
+  // 7. Start an agent effect step pinned to the current activeGenId (RCU read-side section)
+  action startStep: bool = {
+    nondet sessionId = SESSIONS.oneOf()
+    val activeGen = gens.get(activeGenId)
+    nondet allowed = canStartStep_valid(activeGen).oneOf()
+    val trulyAllowed =
+      activeGen.committed and
+      not(activeGen.terminated) and
+      activeGen.wellFormed and
+      activeGen.capsSafe
+    all {
+      nextStepId <= MAX_STEPS,
+      allowed,
+      val newStep: InFlightStep = {
+        stepId: nextStepId,
+        sessionId: sessionId,
+        genId: activeGenId,
+        status: "running",
+      }
+      all {
+        gens' = gens,
+        nextGenId' = nextGenId,
+        activeGenId' = activeGenId,
+        rollbackGenId' = rollbackGenId,
+        swap' = swap,
+        steps' = steps.append(newStep),
+        nextStepId' = nextStepId + 1,
+        logLen' = logLen + 1,
+        badTransition' = badTransition or not(trulyAllowed),
+      }
+    }
+  }
+
+  // 8. Cooperatively mark an in-flight step as aborting (uses verified markStepAborting fold)
+  action abortStep: bool = {
+    nondet idx = steps.indices().oneOf()
+    val target = steps[idx]
+    val nextSteps = markStepAborting(steps, target.stepId)
+    all {
+      steps.length() > 0,
+      target.status == "running",
+      markStepAborting_ensures(steps, target.stepId, nextSteps),
+      gens' = gens,
+      nextGenId' = nextGenId,
+      activeGenId' = activeGenId,
+      rollbackGenId' = rollbackGenId,
+      swap' = swap,
+      steps' = nextSteps,
+      nextStepId' = nextStepId,
+      logLen' = logLen,
+      badTransition' = badTransition,
+    }
+  }
+
+  // 9. Complete (or finish aborting) an in-flight step, releasing its RCU pin
+  action finishStep: bool = {
+    nondet idx = steps.indices().oneOf()
+    val target = steps[idx]
+    val nextSteps = removeStepList(steps, target.stepId)
+    all {
+      steps.length() > 0,
+      removeStep_ensures(steps, target.stepId, nextSteps),
+      gens' = gens,
+      nextGenId' = nextGenId,
+      activeGenId' = activeGenId,
+      rollbackGenId' = rollbackGenId,
+      swap' = swap,
+      steps' = nextSteps,
+      nextStepId' = nextStepId,
+      logLen' = logLen + 1,
+      badTransition' = badTransition,
+    }
+  }
+
+  // 10. RCU reclamation: terminate a worker generation once inactive, not bootstrap keel, not rollback anchor, not candidate, and 0 pinned steps
+  action terminateGeneration: bool = {
+    nondet gid = gens.keys().oneOf()
+    val g = gens.get(gid)
+    nondet allowed = canTerminateGeneration_valid(g, activeGenId, rollbackGenId, swap, steps).oneOf()
+    val trulyAllowed =
+      not(g.terminated) and
+      (g.genId != 0) and
+      (g.genId != activeGenId) and
+      (g.genId != rollbackGenId) and
+      (SwapPhase_is_idle(swap) or (SwapPhase_candidateId(swap) != g.genId)) and
+      steps.indices().forall(i => steps[i].genId != g.genId)
+    all {
+      allowed,
+      gens' = gens.put(gid, { ...g, terminated: true }),
+      nextGenId' = nextGenId,
+      activeGenId' = activeGenId,
+      rollbackGenId' = rollbackGenId,
+      swap' = swap,
+      steps' = steps,
+      nextStepId' = nextStepId,
+      logLen' = logLen + 1,
+      badTransition' = badTransition or not(trulyAllowed),
+    }
+  }
+
+  action step: bool = any {
+    stageGeneration,
+    beginShadow,
+    shadowPass,
+    commitGeneration,
+    abortSwap,
+    rollbackGeneration,
+    startStep,
+    abortStep,
+    finishStep,
+    terminateGeneration,
+  }
+
+  // --- Global System Safety Invariants ---
+
+  // I1. Active generation always exists, is committed, alive, well-formed, and capability-safe.
+  val ActiveGenSoundInv =
+    activeGenId.in(gens.keys()) and
+    val ag = gens.get(activeGenId)
+    ag.committed and not(ag.terminated) and ag.wellFormed and ag.capsSafe and ag.shadowPassed
+
+  // I2. Unbrickable rollback: bootstrap keel (gen 0) is ALWAYS alive, and whenever activeGenId != 0,
+  //     rollbackGenId points to a distinct committed, alive, well-formed, caps-safe generation.
+  val UnbrickableRollbackInv =
+    0.in(gens.keys()) and not(gens.get(0).terminated) and
+    ((activeGenId != 0) implies (
+      rollbackGenId >= 0 and
+      rollbackGenId != activeGenId and
+      rollbackGenId.in(gens.keys()) and
+      val rg = gens.get(rollbackGenId)
+      rg.committed and not(rg.terminated) and rg.wellFormed and rg.capsSafe
+    )) and
+    ((activeGenId == 0) implies (rollbackGenId == -1))
+
+  // I3. RCU 2-version pinning safety: EVERY in-flight step is pinned to a committed, alive, well-formed, caps-safe generation.
+  val RcuPinningInv =
+    steps.indices().forall(i =>
+      val gid = steps[i].genId
+      gid.in(gens.keys()) and
+      val g = gens.get(gid)
+      g.committed and not(g.terminated) and g.wellFormed and g.capsSafe
+    )
+
+  // I4. Shadow isolation: any active staged/shadow swap points to an existing, uncommitted, alive, well-formed, caps-safe candidate.
+  val SwapCandidateInv =
+    not(SwapPhase_is_idle(swap)) implies (
+      val cid = SwapPhase_candidateId(swap)
+      cid.in(gens.keys()) and
+      val cg = gens.get(cid)
+      not(cg.committed) and not(cg.terminated) and cg.wellFormed and cg.capsSafe
+    )
+
+  // I5. Monotone capability & well-formedness discipline across ALL committed generations.
+  val CommittedSoundInv =
+    gens.keys().forall(gid =>
+      val g = gens.get(gid)
+      g.committed implies (g.wellFormed and g.capsSafe and g.shadowPassed)
+    )
+
+  // I6. No contract-weakening / illegal transition ever fired.
+  val NoBadTransitionInv = not(badTransition)
+
+  // Combined safety invariant checked exhaustively by TLC and challenged by `lemmascript-quint mutate`.
+  val KeelSafety =
+    ActiveGenSoundInv and
+    UnbrickableRollbackInv and
+    RcuPinningInv and
+    SwapCandidateInv and
+    CommittedSoundInv and
+    NoBadTransitionInv
+}
