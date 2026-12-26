@@ -4,7 +4,9 @@
 
 This tutorial has two parts:
 - **[Part I: Using Theseus](#part-i-using-theseus)** — mental model, quickstart, writing plugins, inventing/replacing/retracting open protocols through the agent loop, capability safety, rollback, and connecting a real LLM.
-- **[Part II: Under the Hood](#part-ii-under-the-hood)** — the 4-layer architecture, how the Dafny-verified microkernel works, the real concurrency bugs caught by Quint & review (multi-hop rollback, split-phase async reclamation, same-session exclusion, and stale proposals), how `lemmascript-quint` drives TLC / `mutate` / live Worker-Thread MBT, and the explicit trust boundary.
+- **[Part II: Under the Hood](#part-ii-under-the-hood)** — the 4-layer architecture, how the Dafny-verified microkernel works, the real concurrency bugs caught by Quint & review (multi-hop rollback, split-phase async reclamation, same-session exclusion, stale proposals, and invocation-lifetime effect authorization), how `lemmascript-quint` drives TLC / `mutate` / live nested-Worker MBT, and the explicit trust boundary.
+
+For the full chronological story of the counterexamples and design lessons behind the verification boundary, see **[RETROSPECTIVE.md](RETROSPECTIVE.md)**.
 
 ---
 
@@ -24,7 +26,8 @@ Five nouns explain the entire system:
 
 ### 2. Prerequisites & Quickstart
 
-You need **Node ≥ 24** (runs erasable TypeScript natively—no build step), **Dafny 4.11+**, **Quint 0.32+**, and built sibling checkouts of `../LemmaScript` and `../lemmascript-quint`.
+- **To run the demo and all 32 Worker-Thread tests (`npm run demo`, `npm run test:e2e`):** you need **only Node ≥ 24** (runs erasable TypeScript natively—no `npm install`, no API key, and no formal verification tools required).
+- **To run the full formal verification stack (`npm run verify`, `npm run verify:tlc`, `npm run verify:mutate`):** you also need **Dafny 4.11+**, **Quint 0.32+**, Java 21 (for TLC), and built sibling checkouts of `../LemmaScript` and `../lemmascript-quint`.
 
 Run the end-to-end walkthrough first:
 
@@ -40,7 +43,7 @@ You'll watch a live agent session:
 4. Propose an **infinite-loop plugin** (`while (true) {}`), have shadow execution time out and hard-reclaim its Worker isolate via `worker.terminate()`, leaving the active generation untouched.
 5. Hold a step deterministically pinned to an older generation across two concurrent upgrades while a second session runs immediately on the newest generation, reclaim the older generation the instant the pinned step completes, and perform a **multi-hop rollback** all the way back to the Bootstrap Keel (**Gen 0**).
 
-Run the entire verification and test suite (`typecheck` + 108 Dafny VCs + `gen-check` + Quint simulation + 8 negative controls + 116 live MBT traces + 31 e2e & regression tests + demo):
+Run the entire verification and test suite (`typecheck` + 108 Dafny VCs + `gen-check` + Quint simulation + 8 negative controls + 116 live MBT traces + 32 e2e & regression tests + demo):
 
 ```sh
 npm run verify
@@ -211,7 +214,9 @@ Or programmatically:
 const bp = createBootstrapBlueprint({ useApiLlm: true });
 ```
 
-See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertises all live `proto:tool` contributors as OpenAI function tools (`buildOpenAiTools`), parses `tool_calls` into `{ kind: "tool_call", toolName, toolArgs }` (`parseOpenAiDecision`), fast-acks shadow probes unless `THESEUS_SHADOW_USE_API=1`, and honors `cap.signal` so aborting a pinned step cancels the in-flight `fetch` cooperatively.
+See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertises all live `proto:tool` contributors as OpenAI function tools (`buildOpenAiTools`), parses multi-tool `tool_calls` into native OpenAI tool-call rounds (`parseOpenAiDecision`), fast-acks shadow probes unless `THESEUS_SHADOW_USE_API=1`, and honors `cap.signal` so aborting a pinned step (including pressing `Ctrl+C` in `demo/chat.ts`) cancels the in-flight `fetch` cooperatively.
+
+> **Security note for `npm run chat`:** Generated plugin JavaScript executes locally inside Node.js Worker Threads, and **Node Worker Threads inherit `process.env` (including `OPENAI_API_KEY`) by default**. Treat live chat as a local developer prototype, run it only in trusted environments, and use a scoped, low-limit API key.
 
 ---
 
@@ -319,9 +324,9 @@ Both `specs/keel.qnt` (exhaustively verified by TLC + negative control `keel_bug
 
 - **Formally proved (unbounded Dafny, 108 VCs, 0 `assume`):** Capability attenuation & non-escalation (`attenuateCaps`, `canProposeCaps`, `generationCapsSafe`), exact owner-keyed retraction (`retractOwnerContributions`, `Lemma_RetractExactAfterAdd`), permutation-preserving priority resolution (`resolvePriorityChain`, `Lemma_PermPreservesProtocolCount`), referential `generationWellFormed` (including `uniqueContributionIds`), all swap / stale-proposal / origin-authorized-commit / rollback / split-phase RCU / session-exclusion / invocation-tree subtree-fencing / monotone shadow-mode / live-effect-authorization guards in `keel.ts`, plus 4 unbounded algebraic lemmas (`Lemma_FenceSubtreeBlocksAllDescendants`, `Lemma_ShadowNeverProducesLiveEffect`, `Lemma_FencedOriginCannotCommit`, `Lemma_AbortedStepOriginCannotCommit`).
 - **Exhaustively model-checked (TLC, 321,252 + 38,707 distinct states + 8 negative controls):** Multi-actor concurrent safety across staging, shadow testing, origin-bound commits, aborts, multi-hop rollbacks, same-session exclusion, stale proposals, and split-phase async RCU reclamation (`specs/keel.qnt`, depth 28), PLUS arbitrary-depth invocation trees, `Promise.race` early settlement, shadow-to-live isolation across promotion, and adversarial live-effect probes (`specs/effects.qnt`, depth 15).
-- **Empirically tested runtime shell (live MBT & e2e — bridges verified specs to live Node Worker Threads):** Bit-for-bit conformance of `Vessel` + real Node Worker Threads to BOTH `specs/keel.qnt` (76 traces) and `specs/effects.qnt` (40 nested-Worker traces with 439 adversarial `cell.set` probes), boot-time contribution export verification (`worker-entry.mjs`), 300ms graceful-then-forced settlement for uncooperative hangs, hung host `shadowRunner` unwinding, host `shadowRunner` enforcement, native OpenAI multi-tool-call protocol + group-safe compaction, non-JSON output normalization, partial-success durability, and 31 e2e + regression tests. Note that forced abort settlement revokes access to host effects immediately via kernel-verified fencing, while an uncooperative JS computation may still exist in the Worker isolate until generation reclamation calls `worker.terminate()` (e.g., via `/rollback` in `demo/chat.ts`).
+- **Empirically tested runtime shell (live MBT & e2e — bridges verified specs to live Node Worker Threads):** Bit-for-bit conformance of `Vessel` + real Node Worker Threads to BOTH `specs/keel.qnt` (76 traces) and `specs/effects.qnt` (40 nested-Worker traces with 439 adversarial `cell.set` probes), boot-time contribution export verification (`worker-entry.mjs`), 300ms graceful-then-forced settlement for uncooperative hangs, hung host `shadowRunner` unwinding, host `shadowRunner` enforcement, stale-origin host API guards, native OpenAI multi-tool-call protocol + group-safe compaction, non-JSON output normalization, partial-success durability, and 32 e2e + regression tests. Note that forced abort settlement revokes access to host effects immediately via kernel-verified fencing, while an uncooperative JS computation may still exist in the Worker isolate until generation reclamation calls `worker.terminate()` (e.g., via `/rollback` in `demo/chat.ts`).
 - **Trusted Computing Base (not formally verified):**
-  - **Node.js Worker-Thread / V8 sandbox boundary:** Worker Threads separate heaps and allow hard `worker.terminate()`, *not* adversarial OS-level confinement against malicious code importing `node:fs` or `node:child_process`. Hardening untrusted third-party or adversarial code requires Node's `--permission` model, `module.registerHooks` import filtering, OS subprocesses, or Wasm components—without changing the verified kernel.
+  - **Node.js Worker-Thread / V8 sandbox boundary:** Worker Threads separate heaps and allow hard `worker.terminate()`, *not* adversarial OS-level confinement against malicious code importing `node:fs` or `node:child_process`, and **they inherit `process.env` (including `OPENAI_API_KEY`) by default**. Hardening untrusted third-party or adversarial code requires Node's `--permission` model, `module.registerHooks` import filtering, explicit `env` scrubbing + host-side LLM proxying, OS subprocesses, or Wasm components—without changing the verified kernel.
   - **External I/O & LLM APIs:** Disk durability of JSONL appends (`DurableVoyageLog`) and external network responses (`src/plugins/api-llm.ts`).
 
 ---
@@ -336,7 +341,7 @@ Both `specs/keel.qnt` (exhaustively verified by TLC + negative control `keel_bug
 | `npm run verify:tlc` | Exhaustive TLC model checking (321,252 + 38,707 distinct states + 8 negative controls) |
 | `npm run verify:mutate` | `lemmascript-quint mutate` contract adequacy check on `keel.ts` vs `keel.qnt` (40 clauses) & `effects.qnt` (31 clauses) |
 | `npm run test:mbt` | Live `runQuintMBT` against `Vessel` (60 control-plane + 16 held-Worker + 40 nested-Worker `effects.qnt` traces = 116 traces) |
-| `npm run test:e2e` | 31 end-to-end Worker-Thread & reviewer regression tests (`vessel_e2e.spec.ts` + `theseus-c87fd6d.test.mjs`) |
+| `npm run test:e2e` | 32 end-to-end Worker-Thread & reviewer regression tests (`vessel_e2e.spec.ts` + `theseus-c87fd6d.test.mjs`) |
 | `npm run demo` | Runnable walkthrough of agent-driven self-evolution, safety, fault isolation, RCU & multi-hop rollback |
 | `npm run chat` | Interactive live LLM REPL (`node --env-file=.env demo/chat.ts`, see `.env.example`) |
 | `npm run verify` | Runs `typecheck`, `dafny`, `quint`, `mbt`, `e2e`, and `demo` in one shot |
