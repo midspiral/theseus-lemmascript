@@ -60,12 +60,20 @@ export async function runTurn(
     });
 
     if (decision.kind === "tool_call" && decision.toolName) {
-      const toolOut = await cap.call<unknown>("protocol.invoke", {
-        protocolId: "proto:tool",
-        contribId: decision.toolName,
-        sessionId,
-        payload: { sessionId, ...(decision.toolArgs ?? {}) },
-      });
+      let toolOut: unknown;
+      try {
+        toolOut = await cap.call<unknown>("protocol.invoke", {
+          protocolId: "proto:tool",
+          contribId: decision.toolName,
+          sessionId,
+          payload: { sessionId, ...(decision.toolArgs ?? {}) },
+        });
+      } catch (err) {
+        toolOut = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
       lastToolResult = { toolName: decision.toolName, output: toolOut };
       toolHistory.push(lastToolResult);
       messages = [

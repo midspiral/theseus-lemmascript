@@ -10,10 +10,13 @@ import type {
  * Real LLM API adapter plugin contributing to `proto:llm`.
  *
  * Plugs into the exact same `proto:llm` open protocol as `mock-llm` via any
- * OpenAI-compatible `/chat/completions` endpoint (configured via `OPENAI_API_KEY`,
- * `OPENAI_BASE_URL`, `OPENAI_MODEL`), with full tool-calling support so a real
- * model can inspect live protocols and author/shadow-test/install self-modifications
- * through `propose_evolution`.
+ * OpenAI-compatible `/chat/completions` endpoint. All model & provider choices
+ * live in `.env` (see `.env.example`) rather than being baked into plugin code:
+ *   - `OPENAI_API_KEY`           (required)
+ *   - `OPENAI_MODEL`             (required, e.g. `gpt-6-luna`, `gpt-6.2-sol`, ...)
+ *   - `OPENAI_BASE_URL`          (optional, defaults to `https://api.openai.com/v1`)
+ *   - `OPENAI_REASONING_EFFORT`  (optional, forwarded as `reasoning_effort` when set)
+ *   - `THESEUS_SHADOW_USE_API`   (optional, set `1` to call the API during shadow probes)
  */
 
 export interface OpenAiToolDef {
@@ -188,16 +191,75 @@ export function parseOpenAiDecision(data: OpenAiChatResponse): LlmDecision {
   return { kind: "reply", text: String(msg?.content ?? "") };
 }
 
+/** Build the `/chat/completions` JSON body strictly from the provided options (no model heuristics). */
+export function buildOpenAiRequestBody(params: {
+  model: string;
+  systemPrompt: string;
+  messages: ChatMessage[];
+  tools: OpenAiToolDef[];
+  reasoningEffort?: string;
+}): Record<string, unknown> {
+  const { model, systemPrompt, messages, tools, reasoningEffort } = params;
+  const body: Record<string, unknown> = {
+    model,
+    messages: [
+      { role: "system", content: systemPrompt },
+      ...messages.map(m => ({
+        role: m.role === "tool" ? "user" : m.role,
+        content: m.toolName ? `[tool:${m.toolName}] ${m.content}` : m.content,
+      })),
+    ],
+  };
+
+  if (tools.length > 0) {
+    body.tools = tools;
+    body.tool_choice = "auto";
+  }
+
+  if (reasoningEffort && reasoningEffort.trim().length > 0) {
+    body.reasoning_effort = reasoningEffort.trim();
+  }
+
+  return body;
+}
+
+function buildSystemPrompt(genId: number, protocols: ProtocolIntrospection[]): string {
+  return [
+    `You are an agent running inside Theseus (generation ${genId}), a verified self-modifying agent harness.`,
+    `Live open protocols: ${protocols.map(p => `${p.id}(${p.policy})`).join(", ")}.`,
+    `You may call any live tool, including inspect_protocols and propose_evolution, to evolve your own harness live.`,
+    `Plugin authoring contract when using propose_evolution.patch.addModules:`,
+    `- Modules are plain inline ESM (no imports of host files; pure JS).`,
+    `- proto:turn-hook exports: \`export async function onTurn(ctxState, cap)\` where \`ctxState = { sessionId, messages, hookTrace }\`; return \`{ ...ctxState, messages, hookTrace }\`.`,
+    `- proto:tool exports: \`export async function fnName(payload, cap)\` returning JSON-serializable output.`,
+    `- \`cap.call(op, args)\` supports: \`protocol.list\`, \`protocol.resolve\`, \`protocol.invoke\` ({ protocolId, contribId?, sessionId, payload }), \`cell.get\`, \`cell.set\`, \`note.read\`.`,
+    `- Keep \`caps: []\` on pure hooks/tools (self-mod cannot grant cap:fs-write or cap:root). Contribution (protocolId, id) pairs must be unique.`,
+    `- Note: a newly committed generation takes effect on the NEXT user turn (the current turn remains RCU-pinned to generation ${genId}).`,
+  ].join("\n");
+}
+
 export async function decide(
   payload: { messages: ChatMessage[]; genId?: number },
   cap: PluginCapProxy,
 ): Promise<LlmDecision> {
   const apiKey = process.env.OPENAI_API_KEY;
+  const model = process.env.OPENAI_MODEL;
   const baseUrl = (process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, "");
-  const model = process.env.OPENAI_MODEL ?? "gpt-4o-mini";
 
   if (!apiKey) {
-    throw new Error("api-llm requires OPENAI_API_KEY in environment");
+    throw new Error("api-llm requires OPENAI_API_KEY in environment (.env)");
+  }
+  if (!model) {
+    throw new Error("api-llm requires OPENAI_MODEL in environment (.env, see .env.example)");
+  }
+
+  // In shadow verification mode, fast-ack by default so shadow-testing LLM-authored hooks/tools
+  // is instant, deterministic, and free (opt in to live shadow API calls with THESEUS_SHADOW_USE_API=1).
+  if (cap.isShadow && process.env.THESEUS_SHADOW_USE_API !== "1") {
+    return {
+      kind: "reply",
+      text: `[shadow-ack gen ${cap.genId}] ok (${payload.messages.length} msgs)`,
+    };
   }
 
   const [toolContribs, protocols] = await Promise.all([
@@ -205,14 +267,15 @@ export async function decide(
     cap.call<ProtocolIntrospection[]>("protocol.list"),
   ]);
   const tools = buildOpenAiTools(toolContribs);
+  const systemPrompt = buildSystemPrompt(cap.genId, protocols);
+  const body = buildOpenAiRequestBody({
+    model,
+    systemPrompt,
+    messages: payload.messages,
+    tools,
+    reasoningEffort: process.env.OPENAI_REASONING_EFFORT,
+  });
 
-  const systemPrompt = [
-    `You are an agent running inside Theseus (generation ${cap.genId}).`,
-    `Live open protocols: ${protocols.map(p => `${p.id}(${p.policy})`).join(", ")}.`,
-    `You may call available tools, including inspect_protocols and propose_evolution to safely self-evolve your own harness.`,
-  ].join(" ");
-
-  const { messages } = payload;
   const res = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
@@ -220,17 +283,7 @@ export async function decide(
       authorization: `Bearer ${apiKey}`,
     },
     signal: cap.signal,
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        ...messages.map(m => ({
-          role: m.role === "tool" ? "user" : m.role,
-          content: m.toolName ? `[tool:${m.toolName}] ${m.content}` : m.content,
-        })),
-      ],
-      ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
-    }),
+    body: JSON.stringify(body),
   });
 
   if (!res.ok) {

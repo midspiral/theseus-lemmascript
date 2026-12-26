@@ -10,7 +10,7 @@ import {
   createBootstrapBlueprint,
   retractOwnerFromBlueprint,
 } from "../src/plugins/blueprints.ts";
-import { buildOpenAiTools, parseOpenAiDecision } from "../src/plugins/api-llm.ts";
+import { buildOpenAiRequestBody, buildOpenAiTools, parseOpenAiDecision } from "../src/plugins/api-llm.ts";
 import type { ChatMessage } from "../src/runtime/types.ts";
 
 /** Helper: shadow replay recent turn against candidate generation under isolated shadow state cells. */
@@ -448,6 +448,23 @@ test("6. Ordinary agent loop `evolve:compactor` and `api-llm` OpenAI tool-callin
       choices: [{ message: { content: "All set." } }],
     });
     assert.deepEqual(parsedReply, { kind: "reply", text: "All set." });
+
+    const reqWithoutEffort = buildOpenAiRequestBody({
+      model: "any-model",
+      systemPrompt: "sys",
+      messages: [{ role: "user", content: "hi", genId: 0 }],
+      tools,
+    });
+    assert.equal("reasoning_effort" in reqWithoutEffort, false);
+
+    const reqWithEffort = buildOpenAiRequestBody({
+      model: "any-model",
+      systemPrompt: "sys",
+      messages: [{ role: "user", content: "hi", genId: 0 }],
+      tools,
+      reasoningEffort: "none",
+    });
+    assert.equal(reqWithEffort.reasoning_effort, "none");
   } finally {
     await vessel.shutdown();
   }

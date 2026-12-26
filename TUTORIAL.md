@@ -198,14 +198,20 @@ You can also invoke `vessel.proposeAndEvolve({ proposerCaps, blueprint, shadowTe
 
 ### 7. Swapping In a Real LLM Provider (With OpenAI Tool Calling)
 
-Because the LLM itself is just a `proto:llm` contributor, switching from `mock-llm` to an OpenAI-compatible API takes one option (or a live generation swap replacing `default-llm`):
+Because the LLM itself is just a `proto:llm` contributor, switching from `mock-llm` to an OpenAI-compatible API takes one option (or a live generation swap replacing `default-llm`). All model and provider choices live in `.env` (see [`.env.example`](.env.example)):
+
+```sh
+cp .env.example .env   # set OPENAI_API_KEY, OPENAI_MODEL, and optional OPENAI_REASONING_EFFORT / OPENAI_BASE_URL
+npm run chat           # interactive live REPL (`node --env-file=.env demo/chat.ts`)
+```
+
+Or programmatically:
 
 ```ts
-// Run with `node --env-file=.env ...` (reads OPENAI_API_KEY, optional OPENAI_BASE_URL & OPENAI_MODEL)
 const bp = createBootstrapBlueprint({ useApiLlm: true });
 ```
 
-See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertises all live `proto:tool` contributors as OpenAI function tools (`buildOpenAiTools`), parses `tool_calls` into `{ kind: "tool_call", toolName, toolArgs }` (`parseOpenAiDecision`), and honors `cap.signal` so aborting a pinned step cancels the in-flight `fetch` cooperatively.
+See [`src/plugins/api-llm.ts`](src/plugins/api-llm.ts): it dynamically advertises all live `proto:tool` contributors as OpenAI function tools (`buildOpenAiTools`), parses `tool_calls` into `{ kind: "tool_call", toolName, toolArgs }` (`parseOpenAiDecision`), fast-acks shadow probes unless `THESEUS_SHADOW_USE_API=1`, and honors `cap.signal` so aborting a pinned step cancels the in-flight `fetch` cooperatively.
 
 ---
 
@@ -326,4 +332,5 @@ Both `specs/keel.qnt` (exhaustively verified by TLC + negative control `keel_bug
 | `npm run test:mbt` | Live `runQuintMBT` against `Vessel` (60 traces / 1,494 steps) + real Node Worker Threads (16 traces / 363 steps) |
 | `npm run test:e2e` | 14 end-to-end Worker-Thread & reviewer regression tests (`vessel_e2e.spec.ts` + `theseus-c87fd6d.test.mjs`) |
 | `npm run demo` | Runnable walkthrough of agent-driven self-evolution, safety, fault isolation, RCU & multi-hop rollback |
+| `npm run chat` | Interactive live LLM REPL (`node --env-file=.env demo/chat.ts`, see `.env.example`) |
 | `npm run verify` | Runs `typecheck`, `dafny`, `quint`, `mbt`, `e2e`, and `demo` in one shot |
