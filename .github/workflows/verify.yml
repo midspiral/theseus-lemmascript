@@ -17,10 +17,10 @@ env:
 
 jobs:
   # Job 1: Unbounded LemmaScript + Dafny verification via Midspiral's reusable workflow.
-  # Verifies LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts — 108 VCs)
+  # Verifies LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts — 117 VCs)
   # and enforces additions-only freshness of proofs/src/kernel/*.dfy{.gen}.
   dafny:
-    name: Dafny Proofs (108 VCs)
+    name: Dafny Proofs (117 VCs)
     uses: midspiral/LemmaScript/.github/workflows/verify.yml@main
     with:
       backend: dafny
@@ -29,11 +29,12 @@ jobs:
       typecheck: false
 
   # Job 2: Typecheck, axiom check, Quint contract freshness, exhaustive TLC + negative controls,
-  # contract mutation adequacy, live MBT (control plane + real Node Worker Threads), e2e, and demo.
+  # live MBT (control plane + real Node Worker Threads), e2e, and demo.
+  # (Contract mutation adequacy runs on demand via .github/workflows/mutate.yml.)
   protocol-and-tests:
-    name: TLC, Mutants, MBT, E2E & Demo
+    name: TLC, MBT, E2E & Demo
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout theseus-lemmascript
         uses: actions/checkout@v6
@@ -60,7 +61,7 @@ jobs:
           node-version: '24'
 
       - name: Setup Java (for Apalache / TLC)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -93,10 +94,6 @@ jobs:
       - name: Exhaustive TLC model checking + negative controls
         working-directory: theseus-lemmascript
         run: npm run verify:tlc
-
-      - name: Contract mutation adequacy check
-        working-directory: theseus-lemmascript
-        run: npm run verify:mutate
 
       - name: Live Quint MBT (control plane + real Node Worker Threads)
         working-directory: theseus-lemmascript

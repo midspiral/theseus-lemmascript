@@ -138,6 +138,33 @@ export function findProtocolIndex(protos: ProtocolDef[], protocolId: string): nu
   return -1;
 }
 
+/** Pure membership predicate: some module in `mods` has `id === moduleId`. */
+export function hasModule(mods: ModuleSpec[], moduleId: string): boolean {
+  //@ verify
+  //@ ensures \result === exists(m, 0 <= m && m < mods.length && mods[m].id === moduleId)
+  if (mods.length === 0) return false;
+  if (mods[0].id === moduleId) return true;
+  return hasModule(mods.slice(1), moduleId);
+}
+
+/** Pure membership predicate: some protocol in `protos` has `id === protocolId`. */
+export function hasProtocol(protos: ProtocolDef[], protocolId: string): boolean {
+  //@ verify
+  //@ ensures \result === exists(p, 0 <= p && p < protos.length && protos[p].id === protocolId)
+  if (protos.length === 0) return false;
+  if (protos[0].id === protocolId) return true;
+  return hasProtocol(protos.slice(1), protocolId);
+}
+
+/** Pure membership predicate: some module in `mods` has `id === moduleId` and `version === version`. */
+export function hasModuleVersion(mods: ModuleSpec[], moduleId: string, version: number): boolean {
+  //@ verify
+  //@ ensures \result === exists(m, 0 <= m && m < mods.length && mods[m].id === moduleId && mods[m].version === version)
+  if (mods.length === 0) return false;
+  if (mods[0].id === moduleId && mods[0].version === version) return true;
+  return hasModuleVersion(mods.slice(1), moduleId, version);
+}
+
 /** Count contributions targeting `protocolId`. */
 export function countProtocolContributions(contribs: Contribution[], protocolId: string): number {
   //@ verify
@@ -292,11 +319,11 @@ export function generationWellFormed(
   //@ ensures \result ==> forall(i, j, 0 <= i && i < j && j < mods.length ==> mods[i].id !== mods[j].id)
   //@ ensures \result ==> forall(i, j, 0 <= i && i < j && j < protos.length ==> protos[i].id !== protos[j].id)
   //@ ensures \result ==> forall(i, j, 0 <= i && i < j && j < contribs.length ==> !(contribs[i].protocolId === contribs[j].protocolId && contribs[i].id === contribs[j].id))
-  //@ ensures \result ==> forall(p, 0 <= p && p < protos.length ==> exists(m, 0 <= m && m < mods.length && mods[m].id === protos[p].owner))
+  //@ ensures \result ==> forall(p, 0 <= p && p < protos.length ==> hasModule(mods, protos[p].owner))
   //@ ensures \result ==> forall(p, 0 <= p && p < protos.length && protos[p].policy === "unique" ==> countProtocolContributions(contribs, protos[p].id) <= 1)
-  //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> exists(p, 0 <= p && p < protos.length && protos[p].id === contribs[c].protocolId))
-  //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> exists(m, 0 <= m && m < mods.length && mods[m].id === contribs[c].owner))
-  //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> exists(m, 0 <= m && m < mods.length && mods[m].id === contribs[c].target.moduleId && mods[m].version === contribs[c].target.version))
+  //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> hasProtocol(protos, contribs[c].protocolId))
+  //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> hasModule(mods, contribs[c].owner))
+  //@ ensures \result ==> forall(c, 0 <= c && c < contribs.length ==> hasModuleVersion(mods, contribs[c].target.moduleId, contribs[c].target.version))
   if (!uniqueModuleIds(mods)) return false;
   if (!uniqueProtocolIds(protos)) return false;
   if (!uniqueContributionIds(contribs)) return false;
@@ -304,7 +331,7 @@ export function generationWellFormed(
   let p = 0;
   while (p < protos.length) {
     //@ invariant 0 <= p && p <= protos.length
-    //@ invariant forall(k, 0 <= k && k < p ==> exists(m, 0 <= m && m < mods.length && mods[m].id === protos[k].owner))
+    //@ invariant forall(k, 0 <= k && k < p ==> hasModule(mods, protos[k].owner))
     //@ invariant forall(k, 0 <= k && k < p && protos[k].policy === "unique" ==> countProtocolContributions(contribs, protos[k].id) <= 1)
     //@ decreases protos.length - p
     if (findModuleIndex(mods, protos[p].owner) < 0) return false;
@@ -317,9 +344,9 @@ export function generationWellFormed(
   let c = 0;
   while (c < contribs.length) {
     //@ invariant 0 <= c && c <= contribs.length
-    //@ invariant forall(k, 0 <= k && k < c ==> exists(p, 0 <= p && p < protos.length && protos[p].id === contribs[k].protocolId))
-    //@ invariant forall(k, 0 <= k && k < c ==> exists(m, 0 <= m && m < mods.length && mods[m].id === contribs[k].owner))
-    //@ invariant forall(k, 0 <= k && k < c ==> exists(m, 0 <= m && m < mods.length && mods[m].id === contribs[k].target.moduleId && mods[m].version === contribs[k].target.version))
+    //@ invariant forall(k, 0 <= k && k < c ==> hasProtocol(protos, contribs[k].protocolId))
+    //@ invariant forall(k, 0 <= k && k < c ==> hasModule(mods, contribs[k].owner))
+    //@ invariant forall(k, 0 <= k && k < c ==> hasModuleVersion(mods, contribs[k].target.moduleId, contribs[k].target.version))
     //@ decreases contribs.length - c
     const contrib = contribs[c];
     const pIdx = findProtocolIndex(protos, contrib.protocolId);

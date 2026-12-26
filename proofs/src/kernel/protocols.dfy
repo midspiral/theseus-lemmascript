@@ -42,6 +42,99 @@ lemma hasCapability_ensures(callerCaps: set<string>, requiredCap: string)
 {
 }
 
+function hasModule(mods: seq<ModuleSpec>, moduleId: string): bool
+{
+  if (|mods| == 0) then
+    false
+  else
+    ((mods[0].id == moduleId) || hasModule(mods[1..], moduleId))
+}
+
+lemma hasModule_ensures(mods: seq<ModuleSpec>, moduleId: string)
+  ensures (hasModule(mods, moduleId) == exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == moduleId)))
+{
+  if |mods| == 0 {
+  } else if mods[0].id == moduleId {
+    assert 0 <= 0 < |mods| && mods[0].id == moduleId;
+  } else {
+    hasModule_ensures(mods[1..], moduleId);
+    if hasModule(mods[1..], moduleId) {
+      var m :| 0 <= m < |mods[1..]| && mods[1..][m].id == moduleId;
+      assert 0 <= m + 1 < |mods| && mods[m + 1].id == moduleId;
+    } else {
+      forall m: int | 0 <= m < |mods|
+        ensures mods[m].id != moduleId
+      {
+        if m > 0 {
+          assert mods[m] == mods[1..][m - 1];
+        }
+      }
+    }
+  }
+}
+
+function hasProtocol(protos: seq<ProtocolDef>, protocolId: string): bool
+{
+  if (|protos| == 0) then
+    false
+  else
+    ((protos[0].id == protocolId) || hasProtocol(protos[1..], protocolId))
+}
+
+lemma hasProtocol_ensures(protos: seq<ProtocolDef>, protocolId: string)
+  ensures (hasProtocol(protos, protocolId) == exists p: int :: (((0 <= p) && (p < |protos|)) && (protos[p].id == protocolId)))
+{
+  if |protos| == 0 {
+  } else if protos[0].id == protocolId {
+    assert 0 <= 0 < |protos| && protos[0].id == protocolId;
+  } else {
+    hasProtocol_ensures(protos[1..], protocolId);
+    if hasProtocol(protos[1..], protocolId) {
+      var p :| 0 <= p < |protos[1..]| && protos[1..][p].id == protocolId;
+      assert 0 <= p + 1 < |protos| && protos[p + 1].id == protocolId;
+    } else {
+      forall p: int | 0 <= p < |protos|
+        ensures protos[p].id != protocolId
+      {
+        if p > 0 {
+          assert protos[p] == protos[1..][p - 1];
+        }
+      }
+    }
+  }
+}
+
+function hasModuleVersion(mods: seq<ModuleSpec>, moduleId: string, version: int): bool
+{
+  if (|mods| == 0) then
+    false
+  else
+    (((mods[0].id == moduleId) && (mods[0].version == version)) || hasModuleVersion(mods[1..], moduleId, version))
+}
+
+lemma hasModuleVersion_ensures(mods: seq<ModuleSpec>, moduleId: string, version: int)
+  ensures (hasModuleVersion(mods, moduleId, version) == exists m: int :: ((((0 <= m) && (m < |mods|)) && (mods[m].id == moduleId)) && (mods[m].version == version)))
+{
+  if |mods| == 0 {
+  } else if mods[0].id == moduleId && mods[0].version == version {
+    assert 0 <= 0 < |mods| && mods[0].id == moduleId && mods[0].version == version;
+  } else {
+    hasModuleVersion_ensures(mods[1..], moduleId, version);
+    if hasModuleVersion(mods[1..], moduleId, version) {
+      var m :| 0 <= m < |mods[1..]| && mods[1..][m].id == moduleId && mods[1..][m].version == version;
+      assert 0 <= m + 1 < |mods| && mods[m + 1].id == moduleId && mods[m + 1].version == version;
+    } else {
+      forall m: int | 0 <= m < |mods|
+        ensures !(mods[m].id == moduleId && mods[m].version == version)
+      {
+        if m > 0 {
+          assert mods[m] == mods[1..][m - 1];
+        }
+      }
+    }
+  }
+}
+
 function countProtocolContributions(contribs: seq<Contribution>, protocolId: string): int
 {
   if (|contribs| == 0) then
@@ -479,11 +572,11 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
   ensures (res ==> forall i: int, j: int :: ((0 <= i) ==> (i < j) ==> (j < |mods|) ==> (mods[i].id != mods[j].id)))
   ensures (res ==> forall i: int, j: int :: ((0 <= i) ==> (i < j) ==> (j < |protos|) ==> (protos[i].id != protos[j].id)))
   ensures (res ==> forall i: int, j: int :: ((0 <= i) ==> (i < j) ==> (j < |contribs|) ==> !(((contribs[i].protocolId == contribs[j].protocolId) && (contribs[i].id == contribs[j].id)))))
-  ensures (res ==> forall p: int :: ((0 <= p) ==> (p < |protos|) ==> exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == protos[p].owner))))
+  ensures (res ==> forall p: int :: ((0 <= p) ==> (p < |protos|) ==> hasModule(mods, protos[p].owner)))
   ensures (res ==> forall p: int :: ((0 <= p) ==> (p < |protos|) ==> protos[p].policy.unique? ==> (countProtocolContributions(contribs, protos[p].id) <= 1)))
-  ensures (res ==> forall c: int :: ((0 <= c) ==> (c < |contribs|) ==> exists p: int :: (((0 <= p) && (p < |protos|)) && (protos[p].id == contribs[c].protocolId))))
-  ensures (res ==> forall c: int :: ((0 <= c) ==> (c < |contribs|) ==> exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[c].owner))))
-  ensures (res ==> forall c: int :: ((0 <= c) ==> (c < |contribs|) ==> exists m: int :: ((((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[c].target.moduleId)) && (mods[m].version == contribs[c].target.version))))
+  ensures (res ==> forall c: int :: ((0 <= c) ==> (c < |contribs|) ==> hasProtocol(protos, contribs[c].protocolId)))
+  ensures (res ==> forall c: int :: ((0 <= c) ==> (c < |contribs|) ==> hasModule(mods, contribs[c].owner)))
+  ensures (res ==> forall c: int :: ((0 <= c) ==> (c < |contribs|) ==> hasModuleVersion(mods, contribs[c].target.moduleId, contribs[c].target.version)))
 {
   var i_t1 := uniqueModuleIds(mods);
   if !(i_t1) {
@@ -501,7 +594,7 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
   while (p < |protos|)
     invariant (0 <= p)
     invariant (p <= |protos|)
-    invariant forall k: int :: ((0 <= k) ==> (k < p) ==> exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == protos[k].owner)))
+    invariant forall k: int :: ((0 <= k) ==> (k < p) ==> hasModule(mods, protos[k].owner))
     invariant forall k: int :: ((0 <= k) ==> (k < p) ==> protos[k].policy.unique? ==> (countProtocolContributions(contribs, protos[k].id) <= 1))
     decreases (|protos| - p)
   {
@@ -510,6 +603,7 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
       return false;
     }
     assert 0 <= i_t4 < |mods| && mods[i_t4].id == protos[p].owner;
+    hasModule_ensures(mods, protos[p].owner);
     var i_branch0 := protos[p].policy.unique?;
     if i_branch0 {
       var i_t5 := countProtocolContributions(contribs, protos[p].id);
@@ -520,14 +614,13 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
     }
     p := (p + 1);
   }
-  assert forall k: int :: ((0 <= k) ==> (k < |protos|) ==> exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == protos[k].owner)));
   var c := 0;
   while (c < |contribs|)
     invariant (0 <= c)
     invariant (c <= |contribs|)
-    invariant forall k: int :: ((0 <= k) ==> (k < c) ==> exists p': int :: (((0 <= p') && (p' < |protos|)) && (protos[p'].id == contribs[k].protocolId)))
-    invariant forall k: int :: ((0 <= k) ==> (k < c) ==> exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[k].owner)))
-    invariant forall k: int :: ((0 <= k) ==> (k < c) ==> exists m: int :: ((((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[k].target.moduleId)) && (mods[m].version == contribs[k].target.version)))
+    invariant forall k: int :: ((0 <= k) ==> (k < c) ==> hasProtocol(protos, contribs[k].protocolId))
+    invariant forall k: int :: ((0 <= k) ==> (k < c) ==> hasModule(mods, contribs[k].owner))
+    invariant forall k: int :: ((0 <= k) ==> (k < c) ==> hasModuleVersion(mods, contribs[k].target.moduleId, contribs[k].target.version))
     decreases (|contribs| - c)
   {
     var contrib := contribs[c];
@@ -554,16 +647,12 @@ method generationWellFormed(mods: seq<ModuleSpec>, protos: seq<ProtocolDef>, con
       return false;
     }
     assert 0 <= pIdx < |protos| && protos[pIdx].id == contribs[c].protocolId;
+    hasProtocol_ensures(protos, contribs[c].protocolId);
     assert 0 <= ownerIdx < |mods| && mods[ownerIdx].id == contribs[c].owner;
+    hasModule_ensures(mods, contribs[c].owner);
     assert 0 <= targetIdx < |mods| && mods[targetIdx].id == contribs[c].target.moduleId && mods[targetIdx].version == contribs[c].target.version;
+    hasModuleVersion_ensures(mods, contribs[c].target.moduleId, contribs[c].target.version);
     c := (c + 1);
-  }
-  forall k: int | 0 <= k < |contribs|
-    ensures exists p': int :: (((0 <= p') && (p' < |protos|)) && (protos[p'].id == contribs[k].protocolId))
-    ensures exists m: int :: (((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[k].owner))
-    ensures exists m: int :: ((((0 <= m) && (m < |mods|)) && (mods[m].id == contribs[k].target.moduleId)) && (mods[m].version == contribs[k].target.version))
-  {
-    assert k < c;
   }
   return true;
 }

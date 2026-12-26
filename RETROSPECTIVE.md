@@ -127,7 +127,7 @@ Two final review passes caught two smaller harness/API details we also closed:
 
 | Metric | Initial Prototype (`d87f037`) | Release Prototype |
 |---|---|---|
-| **Dafny VCs** (0 `assume`, `gen-check` ✓) | 71 (20 `keel` + 51 `protocols`) | **108** (57 `keel` incl. 4 lemmas + 51 `protocols`) |
+| **Dafny VCs** (0 `assume`, `gen-check` ✓) | 71 (20 `keel` + 51 `protocols`) | **117** (57 `keel` incl. 4 lemmas + 60 `protocols`) |
 | **Exhaustive TLC specs & states** | 1 spec (`keel.qnt`) | **2 specs** (`keel.qnt`: 321,252 states; `effects.qnt`: 38,707 states) |
 | **Verified safety invariants** | 6 | **16** (9 in `keel.qnt` + 7 in `effects.qnt`) |
 | **Negative controls** (caught by TLC & sim) | 2 | **8** (all verified to fail on invariant violation) |

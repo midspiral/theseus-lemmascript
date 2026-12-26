@@ -47,12 +47,12 @@ If the control plane checks authorization only when staging—or relies only on 
 
 The verification stack separates **unbounded mathematical proofs**, **bounded exhaustive model checking**, and **empirical runtime conformance**:
 
-### 1. Unbounded Proofs (Dafny — 108 VCs, 0 `assume`, `gen-check` ✓)
+### 1. Unbounded Proofs (Dafny — 117 VCs, 0 `assume`, `gen-check` ✓)
 
 Holds for **arbitrary** numbers of generations, steps, invocations, tree depths, modules, protocols, and contributions:
 
 - **[`src/kernel/keel.ts`](src/kernel/keel.ts) → [`proofs/src/kernel/keel.dfy`](proofs/src/kernel/keel.dfy) (57 VCs):** Capability non-escalation (`canProposeCaps`), stale-proposal & origin-authorization guards (`canStageGeneration`, `canCommitGeneration`), closed-ancestor subtree fencing (`fenceInvocationSubtree`, `fenceStepInvocations`, `fenceGenerationInvocations`), monotone shadow mode (`childEffectMode`), unified live-effect guard (`canApplyLiveEffect`), unbrickable rollback (`canUseAsRollbackAnchor`, `nextRollbackAnchor`), split-phase RCU reclamation (`canBeginTerminateGeneration`, `canCompleteTerminateGeneration`), same-session exclusion (`canStartStep`), plus 4 unbounded algebraic theorems (`Lemma_FenceSubtreeBlocksAllDescendants`, `Lemma_ShadowNeverProducesLiveEffect`, `Lemma_FencedOriginCannotCommit`, `Lemma_AbortedStepOriginCannotCommit`).
-- **[`src/kernel/protocols.ts`](src/kernel/protocols.ts) → [`proofs/src/kernel/protocols.dfy`](proofs/src/kernel/protocols.dfy) (51 VCs):** Monotone `attenuateCaps` & `generationCapsSafe`, exact owner-keyed retraction (`Lemma_RetractExactAfterAdd`), full referential `generationWellFormed` (including unique `(protocolId, id)` keys), sorted `resolvePriorityChain` with `perm(...)`, and order-independent `Lemma_PermPreservesProtocolCount`.
+- **[`src/kernel/protocols.ts`](src/kernel/protocols.ts) → [`proofs/src/kernel/protocols.dfy`](proofs/src/kernel/protocols.dfy) (60 VCs):** Monotone `attenuateCaps` & `generationCapsSafe`, exact owner-keyed retraction (`Lemma_RetractExactAfterAdd`), full referential `generationWellFormed` (including unique `(protocolId, id)` keys and verified existential membership predicates `hasModule`, `hasProtocol`, `hasModuleVersion`), sorted `resolvePriorityChain` with `perm(...)`, and order-independent `Lemma_PermPreservesProtocolCount`.
 
 ### 2. Bounded Exhaustive Model Checking (Quint / TLC — 359,959 distinct states + 8 negative controls)
 
@@ -98,7 +98,7 @@ npm run chat           # interactive REPL with /rollback, /status, /protocols, C
 Requires Node ≥ 24, Dafny 4.11+, Quint 0.32+, Java 21 (for TLC), and built sibling checkouts of `../LemmaScript` and `../lemmascript-quint`:
 
 ```sh
-npm run verify          # typecheck + Dafny (108 VCs + gen-check) + Quint sim (8 neg controls) + live MBT (116 traces) + e2e (32 tests) + demo
+npm run verify          # typecheck + Dafny (117 VCs + gen-check) + Quint sim (8 neg controls) + live MBT (116 traces) + e2e (32 tests) + demo
 npm run verify:tlc      # exhaustive TLC model checking (321k + 38k states + 8 negative controls)
 npm run verify:mutate   # lemmascript-quint clause & sub-conjunct mutation testing (keel.qnt + effects.qnt)
 npm run demo            # zero-dependency Ship-of-Theseus self-evolution walkthrough (Node 24 only)
