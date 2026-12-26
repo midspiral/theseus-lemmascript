@@ -133,7 +133,7 @@ Two final review passes caught two smaller harness/API details we also closed:
 | **Negative controls** (caught by TLC & sim) | 2 | **8** (all verified to fail on invariant violation) |
 | **Contract mutation kills** (`mutate`) | 10/34 | **19/40** (`keel.qnt`) + **5/31** (`effects.qnt`), 0 errors |
 | **Live `runQuintMBT` traces** | 50 (`echo.ping` workers) | **116** (60 control-plane + 16 held-Worker + 40 nested-Worker `effects.qnt`) |
-| **End-to-end & regression tests** | 4 | **32** (all on real Node 24 Worker Threads) |
+| **End-to-end & regression tests** | 4 | **32** (30 on real Node 24 Worker Threads + 2 direct control-plane tests with `useWorkers: false`) |
 
 ---
 
@@ -147,7 +147,7 @@ Looking across every issue we found, they split cleanly into three categories:
 
 Practical engineering takeaways for future LemmaScript + `lemmascript-quint` projects:
 
-- **Model every `await` as a state-machine split.** Whenever a host transition does synchronous bookkeeping followed by an `await` (like `worker.terminate()` or `shadowRunner`), split the Quint action into `begin*` and `complete*` so TLC explores arbitrary interleavings across the yield point.
+- **Examine every `await` for assumptions that concurrent execution could invalidate.** Not every async yield needs to be split in the formal model, but whenever a host transition spans an `await` whose intermediate state can be observed or raced by concurrent actions (like `worker.terminate()` overlapping a rollback, or `shadowRunner` overlapping an abort), split the Quint action into `begin*` and `complete*` so TLC explores interleavings across the yield point.
 - **Decompose TLC specs over one shared `*.contracts.qnt`.** Putting multi-hop rollback (`MAX_GENS = 4`) and deep invocation trees (`MAX_INVS = 4`) in one monolithic model would explode the state space; splitting them into `specs/keel.qnt` (15s) and `specs/effects.qnt` (1.5s) importing the exact same lowered contracts kept exhaustive TLC fast without duplicating a single line of kernel code.
 - **Always pair new invariants with negative controls and `mutate`.** Our Quint precedence mistake (`x' = a and b`) proved that an unchecked ghost invariant can silently become vacuous. Every invariant should have a failing negative control *and* a runner that verifies the failure was specifically an invariant violation.
 - **Test real concurrency in MBT, not trivial mocks.** Replacing `echo.ping` with held in-flight Workers and nested `protocol.invoke` / `Promise.race` / leaked-`cap` Workers turned MBT from a smoke test into a genuine conformance bridge.
@@ -159,5 +159,5 @@ Practical engineering takeaways for future LemmaScript + `lemmascript-quint` pro
 Keeping the trust boundary explicit is as important as the proofs themselves:
 
 - **Node.js Worker Threads are heap-isolated, not OS sandboxes.** Worker Threads prevent shared-closure leaks and allow hard `worker.terminate()` on infinite loops, but they execute JavaScript locally and **inherit `process.env` (including `OPENAI_API_KEY`) by default**. Production isolation of untrusted or adversarially generated code requires Node `--permission` / module import hooks, OS subprocess sandboxing, or WebAssembly components—orthogonal to the verified kernel.
-- **Forced abort settlement vs. CPU reclamation.** When an uncooperative Worker ignores `cap.signal`, the 300ms grace period force-settles the invocation and immediately revokes all host-effect permissions via kernel-verified fencing, while the underlying JS computation may persist inside the Worker isolate until generation reclamation runs `worker.terminate()` (e.g. via `/rollback`).
+- **Immediate fencing, forced settlement, and CPU reclamation.** Cancellation fences the invocation tree immediately via kernel-verified guards, revoking all host-effect permissions before any cleanup runs. The 300ms grace period governs only how long the host waits for cooperative cleanup before force-settling an uncooperative invocation; the underlying JS computation may still persist inside the Worker isolate until generation reclamation runs `worker.terminate()` (e.g. via `/rollback`).
 - **External I/O and LLM APIs.** Filesystem durability of JSONL appends (`DurableVoyageLog`) and external model responses (`src/plugins/api-llm.ts`) sit outside the formal model.

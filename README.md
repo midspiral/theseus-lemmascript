@@ -6,7 +6,7 @@ A **Ship-of-Theseus** self-modifying, hot-swappable, open-protocol agent harness
 
 ## Try the Demo in 5 Seconds (Node 24 Only)
 
-No `npm install`, no API key, and no Dafny/Quint installation required to run the live walkthrough or the full 32-test Worker-Thread suite:
+No `npm install`, no API key, and no Dafny/Quint installation required to run the live walkthrough or the full 32-test suite:
 
 ```sh
 git clone https://github.com/midspiral/theseus-lemmascript.git
@@ -59,11 +59,11 @@ Holds for **arbitrary** numbers of generations, steps, invocations, tree depths,
 Imports the exact contracts lowered from `src/kernel/keel.ts` into [`src/kernel/keel.contracts.qnt`](src/kernel/keel.contracts.qnt) and exhaustively explores finite concurrency bounds:
 
 - **[`specs/keel.qnt`](specs/keel.qnt) (`KeelSafety`, 9 invariants, `MAX_GENS = 4`, `MAX_STEPS = 3`, 2 sessions):** **321,252 distinct TLC states** (1,523,985 generated, depth 28, **0 violations** in 15s) covering concurrent staging, stale proposals, origin-authorized commits, multi-hop rollback, same-session exclusion, and split-phase async RCU reclamation.
-- **[`specs/effects.qnt`](specs/effects.qnt) (`EffectsSafety`, 7 invariants, `MAX_GENS = 2`, `MAX_INVS = 4`, 1 session):** **38,707 distinct TLC states** (309,264 generated, depth 15, **0 violations** in 1.5s) covering deep invocation trees, `Promise.race` early settlement, shadow children surviving candidate promotion, nested `evolve.propose` racing, step aborts, and adversarial `attemptLiveEffect` probes.
+- **[`specs/effects.qnt`](specs/effects.qnt) (`EffectsSafety`, 7 invariants, `MAX_GENS = 2`, `MAX_INVS = 4`, 1 session):** **38,707 distinct TLC states** (309,264 generated, depth 15, **0 violations** in 1.5s) covering nested invocation trees (up to 4 invocations), `Promise.race` early settlement, shadow children surviving candidate promotion, nested `evolve.propose` racing, step aborts, and adversarial `attemptLiveEffect` probes.
 - **8/8 Negative Controls** (all verified by `scripts/verify.mjs` to fail specifically on their target invariant violation in both TLC and simulator): [`keel_bug_no_rcu.qnt`](specs/keel_bug_no_rcu.qnt), [`keel_bug_escalation.qnt`](specs/keel_bug_escalation.qnt), [`keel_bug_async_reclaim.qnt`](specs/keel_bug_async_reclaim.qnt), [`keel_bug_session_race.qnt`](specs/keel_bug_session_race.qnt), [`keel_bug_stale_proposal.qnt`](specs/keel_bug_stale_proposal.qnt), [`keel_bug_aborted_commit.qnt`](specs/keel_bug_aborted_commit.qnt), [`effects_bug_race_orphan.qnt`](specs/effects_bug_race_orphan.qnt), [`effects_bug_shadow_leak.qnt`](specs/effects_bug_shadow_leak.qnt).
 - **Contract Mutation Adequacy (`npm run verify:mutate`):** `lemmascript-quint mutate` kills **19/40** sub-conjuncts against `keel.qnt` and **5/31** against `effects.qnt` (0 emit/typecheck/runtime errors), including both `originInvokeId` checks, `!parent.fenced`, `!inv.fenced`, `baseGenId === activeGenId`, session exclusion, split-phase `g.reclaiming`, RCU pinning, capability subset, well-formedness, and `shadowPassed`.
 
-### 3. Empirical Runtime Conformance & End-to-End Tests (Real Node 24 Worker Threads)
+### 3. Empirical Runtime Conformance & End-to-End Tests
 
 Tests that the live TypeScript runtime faithfully realizes the verified specs and handles real-world JS/Worker/LLM edge cases:
 
@@ -71,7 +71,7 @@ Tests that the live TypeScript runtime faithfully realizes the verified specs an
   - 60 `keel.qnt` control-plane traces (1,486 steps, 100% of all 11 actions),
   - 16 `keel.qnt` held-Worker traces (360 steps, real in-flight Workers + overlapping async reclamation),
   - 40 `effects.qnt` **nested-Worker traces** (760 steps, 100% of all 12 actions) spawning real nested `protocol.invoke` children & shadow children, settling parents early like `Promise.race`, retaining leaked `cap` handles across settlement/promotion, and firing **439 adversarial `cap.call("cell.set")` probes** verified bit-for-bit against `Vessel.log`.
-- **End-to-End & Regression Suite ([`tests/vessel_e2e.spec.ts`](tests/vessel_e2e.spec.ts), [`tests/theseus-c87fd6d.test.mjs`](tests/theseus-c87fd6d.test.mjs) — 32/32 tests ✓):** Agent-driven observe→shadow-test→install→replace→retract evolution, native OpenAI multi-tool-call protocol + group-safe compaction, non-JSON tool output normalization, boot export validation, direct kernel rejection of the 7-step aborted-origin commit trace, stale-origin host API rejection, structured child & host-op cancellation, shadow-to-live isolation, hung host `shadowRunner` unwinding, partial-success durability, idle `demo/chat.ts` `SIGINT` exit, and all 6 original reviewer regressions.
+- **End-to-End & Regression Suite ([`tests/vessel_e2e.spec.ts`](tests/vessel_e2e.spec.ts), [`tests/theseus-c87fd6d.test.mjs`](tests/theseus-c87fd6d.test.mjs) — 32/32 tests ✓; 30 on real Node 24 Worker Threads + 2 direct control-plane tests with `useWorkers: false`):** Agent-driven observe→shadow-test→install→replace→retract evolution, native OpenAI multi-tool-call protocol + group-safe compaction, non-JSON tool output normalization, boot export validation, direct control-plane kernel rejection of the 7-step aborted-origin commit trace and stale-origin host API calls (Tests 25–26), structured child & host-op cancellation, shadow-to-live isolation, hung host `shadowRunner` unwinding, partial-success durability, idle `demo/chat.ts` `SIGINT` exit, and all 6 original reviewer regressions.
 
 ---
 
@@ -88,7 +88,7 @@ npm run chat           # interactive REPL with /rollback, /status, /protocols, C
 > - **Generated plugin JavaScript executes locally** inside Node.js Worker Threads.
 > - **Node Worker Threads isolate V8 heaps and support hard `worker.terminate()`, not OS-level confinement:** they inherit `process.env` (including `OPENAI_API_KEY`) by default and do not block importing Node built-ins (`node:fs`, `node:child_process`) without additional sandboxing (`--permission`, module import hooks, OS containers, or Wasm).
 > - Run `npm run chat` only in trusted local development environments with a scoped, low-limit API key.
-> - Forced abort settlement (after the 300ms grace period) immediately revokes all host-effect access via kernel-verified fencing, while an uncooperative JS loop may continue consuming CPU inside its Worker isolate until generation reclamation calls `worker.terminate()` (e.g., via `/rollback`).
+> - Cancellation immediately fences the invocation tree via kernel-verified guards, revoking host-effect access before any cleanup runs. The 300ms grace period governs only cooperative cleanup before forced settlement of uncooperative hangs; an uncooperative JS loop may continue consuming CPU inside its Worker isolate until generation reclamation calls `worker.terminate()` (e.g., via `/rollback`).
 > - External I/O durability (`DurableVoyageLog` JSONL appends) and external LLM responses (`src/plugins/api-llm.ts`) are part of the unverified TCB.
 
 ---
