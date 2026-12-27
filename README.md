@@ -22,20 +22,20 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 | | [`src/kernel.contracts.qnt`](./src/kernel.contracts.qnt) | 299 | Auto-generated Quint contracts lowered from `src/kernel.ts` by `lemmascript-quint`. |
 | **Runtime** | [`src/types.ts`](./src/types.ts) | 94 | `Blueprint`, `ModuleBundle` (inline JS, inline erasable `lang: "ts"`, or `filePath`, plus host-only opaque `meta`), `CapProxy`, and `VesselOptions`. |
 | | [`src/worker.mjs`](./src/worker.mjs) | 153 | Node 24 Worker Thread entrypoint with `stripTypeScriptTypes` for inline erasable TypeScript, export verification at boot, and cancellation bridging. |
-| | [`src/vessel.ts`](./src/vessel.ts) | 860 | Protected host control plane, durable session state cells, Worker Thread isolation, TOCTOU-free staged snapshots, and shutdown-safe async gates. |
+| | [`src/vessel.ts`](./src/vessel.ts) | 865 | Protected host control plane, durable session state cells, Worker Thread isolation, TOCTOU-free staged snapshots, and shutdown-safe async gates. |
 | **Formal Proofs & Model** | [`proofs/src/kernel.dfy`](./proofs/src/kernel.dfy) | 571 | Unbounded Dafny proof of `src/kernel.ts` (**68 verified, 0 errors, 0 assumes**, enforced via `lsc gen-check`). |
 | | [`specs/kernel.qnt`](./specs/kernel.qnt) | 362 | Contract-linked transition-system model verifying **7 global safety invariants** (exhaustively checked in TLC). |
 | | `specs/bug_*.qnt` (3 files) | 116 | Negative controls proving `OriginAuthorizedCommitInv`, `TwoGateAdmissionInv`, and `RcuPinningInv` catch real bugs in both Quint simulation and TLC. |
 | **Motivating Example** | [`examples/allocator/obligation.dfy`](./examples/allocator/obligation.dfy) | 56 | Immutable host proof obligations for `proto:allocator` (Boundedness, Budget Conservation, 2-Safety Resource Monotonicity). |
 | | [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts) | 269 | Application `preBootGate` (export binding, Gen 0 shell pinning, `lsc gen`, `lsc gen-check`, zero-axiom audit, `dafny verify --verify-included-files`) + `shadowGate` (empirical fairness). |
 | | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 450 | Gen 0 greedy, 2×2 controls (all-zeros, non-monotonic hybrid `< 6`, axiom smuggler, broken unreferenced lemma), and verbatim LLM-authored `equal-share-v3`. |
-| | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 215 | Self-reflective demo: the Worker inspects its own durable `history` cell, detects starvation, and autonomously calls `cap.call("evolve", ...)` with inline `lang: "ts"` + `meta.proofDfy`. |
-| **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 439 | 8 core runtime, concurrency & security tests. |
-| | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 980 steps, origin-bound swaps & live `cell.set` probes). |
+| | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 217 | Self-reflective demo: the Worker inspects its own durable `history` cell, detects starvation, and autonomously calls `cap.call("evolve", ...)` with inline `lang: "ts"` + `meta.proofDfy`. |
+| **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 468 | 9 core runtime, concurrency & security tests. |
+| | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 991 steps, origin-bound swaps & live `cell.set` probes). |
 | | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 162 | End-to-end proof-carrying allocator 2×2 matrix, export-binding security, shell pinning, and self-reflective evolution. |
 | | [`scripts/verify.mjs`](./scripts/verify.mjs) | 183 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`). |
 
-**Core runtime (`src/` excluding generated contracts):** 1,572 lines across 4 files.
+**Core runtime (`src/` excluding generated contracts):** 1,577 lines across 4 files.
 
 **Reading order (20 minutes):**
 1. [`src/kernel.ts`](./src/kernel.ts) — every safety guard lives here as pure TypeScript.
@@ -107,9 +107,9 @@ npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (
 | `npm run typecheck` | Strict TypeScript across `src/`, `examples/`, `tests/` | 0 errors |
 | `npm run verify:dafny` | `lsc gen-check` + axiom-free check + `dafny verify proofs/src/kernel.dfy` | **68 verified, 0 errors** |
 | `npm run verify:quint` | `lemmascript-quint check` + 400-trace Quint sim + 3 negative controls | Pass + 3/3 violations caught |
-| `npm run verify:tlc` | Exhaustive TLC on `specs/kernel.qnt` + 3 TLC negative controls | **21.3M states / 2.93M distinct, 0 errors** + 3/3 violations caught |
-| `npm run test:mbt` | Live Quint MBT driving real Node 24 Workers (origin-bound swaps + `cell.set`) | **40 traces, 980 steps, 52 live `cell.set` probes** |
-| `npm run test:core` | Pre-boot, TOCTOU, shutdown, failed boot, clone errors, stale/aborted origin, RCU | **8/8 passed** |
+| `npm run verify:tlc` | Exhaustive TLC on `specs/kernel.qnt` + 3 TLC negative controls | **20.5M states / 2.82M distinct, 0 errors** + 3/3 violations caught |
+| `npm run test:mbt` | Live Quint MBT driving real Node 24 Workers (origin-bound swaps + `cell.set`) | **40 traces, 991 steps, 55 live `cell.set` probes** |
+| `npm run test:core` | Pre-boot, TOCTOU, shutdown, concurrent/failed boot, clone errors, stale/aborted origin, RCU | **9/9 passed** |
 | `npm run test:allocator` | Real `lsc` + Dafny `--verify-included-files` + Node 24 Workers (2×2 matrix + security + reflection) | Passed |
 
 ---

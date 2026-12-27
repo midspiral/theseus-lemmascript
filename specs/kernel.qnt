@@ -79,9 +79,9 @@ module kernel_base {
     unauthorizedEffects' = 0,
   }
 
-  // Stage a candidate generation via the verified `canStage` contract.
+  // Stage a candidate generation via the verified `canStage` contract (only from host or an invocation on activeGenId).
   action stageGeneration = {
-    val originIds = invs.foldl(Set(-1), (acc, i) => acc.union(Set(i.invokeId)))
+    val originIds = invs.foldl(Set(-1), (acc, i) => if (i.genId == activeGenId) acc.union(Set(i.invokeId)) else acc)
     nondet originId = originIds.oneOf()
     nondet baseId = gens.keys().oneOf()
     nondet valid = Set(true, false).oneOf()

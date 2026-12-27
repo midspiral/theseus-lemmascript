@@ -193,15 +193,17 @@ async function main() {
     console.log(`Pedagogical nuance ([1,1,10], 12 -> wastes 6 units): alloc=${JSON.stringify(nuance.value.alloc)}`);
   }
 
-  // Unbrickable rollback to Gen 0 preserves durable Session 1 history
+  // Unbrickable rollback to Gen 0 recovers full [1,1,10] allocation and leaves Gen 0 active!
   vessel.rollback(0);
   const rb = await vessel.runStep<ReflectResult>(
     1,
     { moduleId: "agent", exportName: "runAndReflect" },
-    { requests: [10, 10, 10], budget: 12 },
+    { requests: [1, 1, 10], budget: 12 },
   ).promise;
   if (rb.ok) {
-    console.log(`After rollback to Gen ${rb.value.genId} ([10,10,10], 12): alloc=${JSON.stringify(rb.value.alloc)} historyLen=${rb.value.historyLen}`);
+    console.log(
+      `After rollback to Gen ${rb.value.genId} ([1,1,10], 12): alloc=${JSON.stringify(rb.value.alloc)} activeGen=${vessel.getActiveGenId()} historyLen=${rb.value.historyLen}`,
+    );
   }
 
   await vessel.shutdown();

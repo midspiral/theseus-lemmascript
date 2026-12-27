@@ -437,3 +437,32 @@ test("8. Aborted in-flight Worker step calling evolve cannot commit even when sh
   await vessel.shutdown();
 });
 
+test("9. Concurrent boot() calls cannot spawn two Gen 0 Workers", async () => {
+  let gateCalls = 0;
+  let releaseGate!: (r: { ok: boolean }) => void;
+  let enteredResolve!: () => void;
+  const entered = new Promise<void>(r => { enteredResolve = r; });
+
+  const vessel = new Vessel(minimalBlueprint(), {
+    preBootGate: async () => {
+      gateCalls++;
+      enteredResolve();
+      return await new Promise<{ ok: boolean }>(r => { releaseGate = r; });
+    },
+  });
+
+  const boot1 = vessel.boot();
+  await entered;
+  // Second concurrent boot() must fail synchronously/immediately while first boot is in flight
+  await assert.rejects(() => vessel.boot(), KeelError);
+  releaseGate({ ok: true });
+  await boot1;
+
+  assert.equal(gateCalls, 1, "Gen 0 preBootGate must execute only once");
+  assert.equal(vessel.getGen(0)?.committed, true);
+  assert.equal(vessel.isWorkerAlive(0), true);
+  // Subsequent boot() after completion is also rejected
+  await assert.rejects(() => vessel.boot(), KeelError);
+  await vessel.shutdown();
+});
+

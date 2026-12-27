@@ -24,8 +24,8 @@ examples/allocator/
   candidates.ts        Gen 0 greedy, 2x2 controls, and verbatim LLM equal-share-v3
   demo.ts              Self-reflective Worker detecting starvation and calling cap.call("evolve")
 tests/
-  core.test.ts         8 core runtime, concurrency & security tests
-  kernel_mbt.test.ts   Live Quint MBT conformance (40 traces, 980 steps on real Workers)
+  core.test.ts         9 core runtime, concurrency & security tests
+  kernel_mbt.test.ts   Live Quint MBT conformance (40 traces, 991 steps on real Workers)
   allocator.test.ts    End-to-end proof-carrying allocator 2x2 matrix, export-binding & shell-pinning checks
 ```
 
@@ -88,7 +88,7 @@ npm run verify:dafny    # lsc gen-check + axiom check + dafny verify proofs/src/
 npm run verify:quint    # lemmascript-quint check + Quint sim + 3 negative controls
 npm run verify:tlc      # Exhaustive TLC (21.8M states) + 3 TLC negative controls
 npm run test:mbt        # Live Quint MBT conformance against real Node 24 Workers (40 traces)
-npm run test:core       # 8 core runtime, TOCTOU, shutdown, aborted-commit & security tests
+npm run test:core       # 9 core runtime, TOCTOU, shutdown, concurrent-boot, aborted-commit & security tests
 npm run test:allocator  # Proof-carrying allocator 2x2 matrix, export-binding, shell-pinning & self-reflection
 npm run demo            # Self-reflective allocator demonstration
 npm run verify          # Run all CI checks (excluding TLC)

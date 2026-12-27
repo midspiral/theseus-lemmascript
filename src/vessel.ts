@@ -118,6 +118,7 @@ export class Vessel {
   private nextInvokeId = 1;
 
   private isShutDown = false;
+  private booting = false;
   private readonly shutdownCtrl = new AbortController();
   private readonly preBootGate?: VesselOptions["preBootGate"];
   private readonly shadowGate?: VesselOptions["shadowGate"];
@@ -218,45 +219,49 @@ export class Vessel {
     if (this.isShutDown) throw new KeelError("Vessel is shut down");
     const bp0 = this.blueprints.get(0)!;
     const gen0 = this.gens.get(0)!;
-    if (gen0.committed || this.isWorkerAlive(0)) {
-      throw new KeelError("Vessel already booted");
+    if (this.booting || gen0.committed || this.isWorkerAlive(0)) {
+      throw new KeelError("Vessel already booted or booting");
     }
+    this.booting = true;
+    try {
+      if (this.preBootGate) {
+        let raced: { aborted: true } | { aborted: false; value: { ok: boolean; error?: string } };
+        try {
+          raced = await raceAbort(
+            this.preBootGate(this, structuredClone(bp0), {
+              genId: 0,
+              isBootstrap: true,
+              signal: this.shutdownCtrl.signal,
+            }),
+            this.shutdownCtrl.signal,
+          );
+        } catch (err) {
+          throw new KeelError(`Gen 0 preBootGate threw: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (raced.aborted || this.isShutDown) {
+          throw new KeelError("Vessel shut down during Gen 0 preBootGate");
+        }
+        if (!raced.value.ok) {
+          throw new KeelError(`Gen 0 rejected by preBootGate: ${raced.value.error ?? "rejected"}`);
+        }
+      }
 
-    if (this.preBootGate) {
-      let raced: { aborted: true } | { aborted: false; value: { ok: boolean; error?: string } };
-      try {
-        raced = await raceAbort(
-          this.preBootGate(this, structuredClone(bp0), {
-            genId: 0,
-            isBootstrap: true,
-            signal: this.shutdownCtrl.signal,
-          }),
-          this.shutdownCtrl.signal,
-        );
-      } catch (err) {
-        throw new KeelError(`Gen 0 preBootGate threw: ${err instanceof Error ? err.message : String(err)}`);
+      gen0.preBootPassed = true;
+      const res = await this.spawnWorker(0, bp0, false);
+      if (this.isShutDown) {
+        gen0.preBootPassed = false;
+        await this.terminateWorker(0);
+        throw new KeelError("Vessel shut down during Gen 0 boot");
       }
-      if (raced.aborted || this.isShutDown) {
-        throw new KeelError("Vessel shut down during Gen 0 preBootGate");
+      if (!res.ok) {
+        gen0.preBootPassed = false;
+        await this.terminateWorker(0);
+        throw new KeelError(`Gen 0 boot failed: ${res.error}`);
       }
-      if (!raced.value.ok) {
-        throw new KeelError(`Gen 0 rejected by preBootGate: ${raced.value.error ?? "rejected"}`);
-      }
+      gen0.committed = true;
+    } finally {
+      this.booting = false;
     }
-
-    gen0.preBootPassed = true;
-    const res = await this.spawnWorker(0, bp0, false);
-    if (this.isShutDown) {
-      gen0.preBootPassed = false;
-      await this.terminateWorker(0);
-      throw new KeelError("Vessel shut down during Gen 0 boot");
-    }
-    if (!res.ok) {
-      gen0.preBootPassed = false;
-      await this.terminateWorker(0);
-      throw new KeelError(`Gen 0 boot failed: ${res.error}`);
-    }
-    gen0.committed = true;
   }
 
   // --- Two-Gate Verified Self-Modification ---
