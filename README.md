@@ -101,7 +101,15 @@ The punchline happens between **`P1` and `P2`**, where **`water-fill` has byte-i
 | *Identical* `water-fill` back under `P1` | **Rejected** (`preBootGate`, 0 Workers booted) | Downgrade: `P1` does not imply active `P2` |
 | Host `rollback()` to `P1`, then resubmit `P1` | **Accepted** | Only the host operator can step back to an earlier spec (still anchored to Root `P0`) |
 
-*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. `equal-share-v3`'s TypeScript source and core lemmas come from a separate live LLM synthesis trial, where the model kept its TypeScript byte-for-byte identical across 3 attempts and evolved only its proof. Having an LLM independently discover and formulate missing obligations like `P1`/`P2` is the natural next experiment.)*
+*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. For live LLM trials where `gpt-6-luna` independently discovers `P1_LLM` and then ratchets its own specification to `P2_LLM` from supplied counterexamples, see [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md).)*
+
+### Recorded Live LLM Specification-Discovery Trials (Outside Core Audit)
+
+Kept cleanly separate from `src/` and `examples/allocator/` in [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md) (no API key required for `npm run verify` or `npm run demo`):
+- **Stage 1 (`P0 -> P1_LLM`, 2 attempts, committed):** Given `[1,1,10], 12 -> [1,1,4]`, `gpt-6-luna` discovered a genuinely distinct intermediate spec (`Sum(requests) <= budget ==> alloc == requests`), repaired its proof across 2 attempts with byte-identical spec & TypeScript, and permanently locked out `equal-share-v3` under untouched `preBootGate`.
+- **Stage 2 (`P1_LLM -> P2_LLM`, two `medium` runs + one `high` run):** Given scarce-budget waste (`[1,5,10], 15 -> [1,5,5]` or `[1,1,10], 11 -> [1,1,3]`):
+  - At `reasoning=medium`, **16/17** proposals discovered exact Work Conservation and **15/17** passed all empirical probes, yet **9** of those 15 carried subtle universal or 2-safety monotonicity bugs (including 1,740 adjacent-budget monotonicity violations) — all blocked by `preBootGate` before any Worker booted.
+  - In the winning Stage-2 run (`reasoning=high`, `[1,1,10], 11`, `max_turns=15` — note multiple changed variables), the model discovered exact Work Conservation (`P2_LLM`), invented cursor-advancing round-robin `alloc-cyclic-saturate` + a forward-induction monotonicity proof (`48 verified, 0 errors, 0 assumes`), committed live as Gen 12 (**7/7** held-out spec generalization, **4/4** lockouts including its own Stage-1 code), and supported host `rollback()` back to `P1_LLM`.
 
 ---
 
@@ -117,7 +125,7 @@ npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (
 
 | Stage | Scope | Result |
 |---|---|---|
-| `npm run typecheck` | Strict TypeScript across `src/`, `examples/`, `tests/` | 0 errors |
+| `npm run typecheck` | Strict TypeScript across `src/`, `examples/`, `tests/`, `experiments/llm-ratchet/` | 0 errors |
 | `npm run verify:dafny` | `lsc gen-check` + axiom-free check + `dafny verify proofs/src/kernel.dfy` | **68 verified, 0 errors** |
 | `npm run verify:quint` | `lemmascript-quint check` + 400-trace Quint sim + 3 negative controls | Pass + 3/3 violations caught |
 | `npm run verify:tlc` | Exhaustive TLC on `specs/kernel.qnt` + 3 TLC negative controls | **20.5M states / 2.82M distinct, 0 errors** + 3/3 violations caught |

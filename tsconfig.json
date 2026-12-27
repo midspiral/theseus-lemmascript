@@ -11,5 +11,5 @@
     "typeRoots": ["../LemmaScript/node_modules/@types"],
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "examples/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "examples/**/*.ts", "tests/**/*.ts", "experiments/llm-ratchet/**/*.ts"]
 }

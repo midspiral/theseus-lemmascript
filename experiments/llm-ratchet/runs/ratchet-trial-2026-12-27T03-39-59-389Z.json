@@ -1,0 +1,149 @@
+{
+  "timestamp": "2026-12-27T03-39-59-389Z",
+  "model": "gpt-6-luna",
+  "reasoningEffort": "medium",
+  "baseUrl": "https://api.openai.com/v1",
+  "elapsedMs": 88502,
+  "succeeded": true,
+  "committedGenId": 3,
+  "discoveredSpecName": "P1: satisfy all demand whenever budget covers it",
+  "totalTurns": 3,
+  "totalAttempts": 2,
+  "heldOutSpecChecks": {
+    "asymmetric-2-2-10": true,
+    "asymmetric-1-5-10": false,
+    "asymmetric-3-1-10": false
+  },
+  "postCommitAllocations": {
+    "observed-waste": [
+      1,
+      1,
+      10
+    ],
+    "equal-10-10-10": [
+      4,
+      4,
+      4
+    ],
+    "scarce-5": [
+      1,
+      1,
+      1
+    ],
+    "surplus-100": [
+      1,
+      2,
+      3
+    ],
+    "asymmetric-2-2-10": [
+      2,
+      2,
+      10
+    ],
+    "asymmetric-1-5-10": [
+      1,
+      5,
+      5
+    ],
+    "asymmetric-3-1-10": [
+      3,
+      1,
+      3
+    ]
+  },
+  "lockoutChecks": {
+    "equalShareDowngradeToP0": "rejected_preboot",
+    "equalShareUnderLlmSpec": "rejected_preboot",
+    "greedyDowngradeToP0": "rejected_preboot"
+  },
+  "continuityAndRollback": {
+    "postSwapGenId": 3,
+    "postSwapSpec": "P1: satisfy all demand whenever budget covers it",
+    "postSwapAlloc": [
+      1,
+      1,
+      10
+    ],
+    "historySurvived": true,
+    "rollbackGenId": 1,
+    "rollbackSpec": "P0:root",
+    "rollbackAllocOnObserved": [
+      1,
+      1,
+      4
+    ]
+  },
+  "winningAttempt": {
+    "turn": 3,
+    "attempt": 2,
+    "name": "alloc-saturating",
+    "specName": "P1: satisfy all demand whenever budget covers it",
+    "specDfy": "\n  predicate Pointwise(requests: seq<int>, budget: int, alloc: seq<int>)\n  {\n    RootObligation.Pointwise(requests, budget, alloc) &&\n    (RootObligation.Sum(requests) <= budget ==> alloc == requests)\n  }\n\n  predicate Relational(requests: seq<int>, b1: int, b2: int, a1: seq<int>, a2: seq<int>)\n  {\n    RootObligation.Relational(requests, b1, b2, a1, a2)\n  }\n",
+    "sourceTs": "//@ backend dafny\n\nexport interface AllocationInput {\n  requests: number[];\n  budget: number;\n}\n\nexport function sumRequests(requests: number[]): number {\n  //@ verify\n  //@ requires forall(i, 0 <= i && i < requests.length ==> requests[i] >= 0)\n  //@ decreases requests.length\n  if (requests.length === 0) return 0;\n  return requests[0] + sumRequests(requests.slice(1));\n}\n\nexport function shareRec(requests: number[], share: number): number[] {\n  //@ verify\n  //@ requires share >= 0\n  //@ requires forall(i, 0 <= i && i < requests.length ==> requests[i] >= 0)\n  //@ decreases requests.length\n  if (requests.length === 0) return [];\n  const req = requests[0];\n  const give = req <= share ? req : share;\n  return [give].concat(shareRec(requests.slice(1), share));\n}\n\nexport function allocate(input: AllocationInput): number[] {\n  //@ verify\n  //@ requires input.budget >= 0\n  //@ requires forall(i, 0 <= i && i < input.requests.length ==> input.requests[i] >= 0)\n  if (sumRequests(input.requests) <= input.budget) return input.requests;\n  if (input.requests.length === 0) return [];\n  const share = Math.floor(input.budget / input.requests.length);\n  return shareRec(input.requests, share);\n}\n",
+    "proofDfy": "\nlemma Lemma_SumRequests(requests: seq<int>)\n  requires RootObligation.ValidRequests(requests)\n  ensures sumRequests(requests) == RootObligation.Sum(requests)\n  decreases |requests|\n{\n  if |requests| > 0 { Lemma_SumRequests(requests[1..]); }\n}\n\nlemma Lemma_ShareBounded(requests: seq<int>, share: int)\n  requires share >= 0 && RootObligation.ValidRequests(requests)\n  ensures var a := shareRec(requests, share);\n          |a| == |requests| && forall i :: 0 <= i < |requests| ==> 0 <= a[i] <= requests[i]\n  decreases |requests|\n{ if |requests| > 0 { Lemma_ShareBounded(requests[1..], share); } }\n\nlemma Lemma_ShareSum(requests: seq<int>, share: int)\n  requires share >= 0 && RootObligation.ValidRequests(requests)\n  ensures RootObligation.Sum(shareRec(requests, share)) <= share * |requests|\n  decreases |requests|\n{\n  if |requests| > 0 {\n    var give := if requests[0] <= share then requests[0] else share;\n    Lemma_ShareSum(requests[1..], share);\n  }\n}\n\nlemma Lemma_ShareMonotonic(requests: seq<int>, share1: int, share2: int)\n  requires 0 <= share1 <= share2 && RootObligation.ValidRequests(requests)\n  ensures var a1 := shareRec(requests, share1);\n          var a2 := shareRec(requests, share2);\n          |a1| == |requests| && |a2| == |requests| &&\n          forall i :: 0 <= i < |requests| ==> a1[i] <= a2[i]\n  decreases |requests|\n{ if |requests| > 0 { Lemma_ShareMonotonic(requests[1..], share1, share2); } }\n\nlemma Lemma_FloorDivMonotonic(a: int, b: int, n: int)\n  requires 0 <= a <= b && n > 0\n  ensures JSFloorDiv(a, n) <= JSFloorDiv(b, n)\n{\n  var qa := a / n;\n  var qb := b / n;\n  assert JSFloorDiv(a, n) == qa && JSFloorDiv(b, n) == qb;\n  if qa > qb { assert (qb + 1) * n <= qa * n; assert false; }\n}\n\nlemma Lemma_AllocateBounded(requests: seq<int>, budget: int)\n  requires RootObligation.ValidRequests(requests) && budget >= 0\n  ensures var a := allocate(AllocationInput(requests, budget));\n          |a| == |requests| && forall i :: 0 <= i < |requests| ==> 0 <= a[i] <= requests[i]\n{\n  Lemma_SumRequests(requests);\n  if RootObligation.Sum(requests) <= budget {\n    assert allocate(AllocationInput(requests, budget)) == requests;\n  } else if |requests| > 0 {\n    Lemma_ShareBounded(requests, JSFloorDiv(budget, |requests|));\n  }\n}\n\nlemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)\n  requires RootObligation.ValidRequests(requests) && budget >= 0\n  ensures NextSpec.Pointwise(requests, budget, allocate(AllocationInput(requests, budget)))\n{\n  Lemma_SumRequests(requests);\n  if RootObligation.Sum(requests) <= budget {\n    assert allocate(AllocationInput(requests, budget)) == requests;\n    assert RootObligation.Sum(allocate(AllocationInput(requests, budget))) <= budget;\n  } else if |requests| == 0 {\n    assert allocate(AllocationInput(requests, budget)) == [];\n  } else {\n    var share := JSFloorDiv(budget, |requests|);\n    assert share >= 0;\n    Lemma_ShareBounded(requests, share);\n    Lemma_ShareSum(requests, share);\n    assert share * |requests| <= budget;\n  }\n}\n\nlemma ProveSatisfiesNext_Relational(requests: seq<int>, b1: int, b2: int)\n  requires RootObligation.ValidRequests(requests) && 0 <= b1 <= b2\n  ensures NextSpec.Relational(\n    requests, b1, b2,\n    allocate(AllocationInput(requests, b1)),\n    allocate(AllocationInput(requests, b2))\n  )\n{\n  Lemma_SumRequests(requests);\n  Lemma_AllocateBounded(requests, b1);\n  Lemma_AllocateBounded(requests, b2);\n  if |requests| > 0 && RootObligation.Sum(requests) > b2 {\n    var s1 := JSFloorDiv(b1, |requests|);\n    var s2 := JSFloorDiv(b2, |requests|);\n    assert sumRequests(requests) > b2;\n    Lemma_FloorDivMonotonic(b1, b2, |requests|);\n    Lemma_ShareMonotonic(requests, s1, s2);\n  }\n}\n",
+    "durationMs": 2656,
+    "outcome": {
+      "ok": true,
+      "genId": 3,
+      "stage": "committed"
+    }
+  },
+  "attempts": [
+    {
+      "turn": 2,
+      "attempt": 1,
+      "name": "alloc-saturating",
+      "specName": "P1: satisfy all demand when budget covers demand",
+      "specDfy": "\n  predicate Pointwise(requests: seq<int>, budget: int, alloc: seq<int>)\n  {\n    RootObligation.Pointwise(requests, budget, alloc) &&\n    (RootObligation.Sum(requests) <= budget ==> alloc == requests)\n  }\n\n  predicate Relational(requests: seq<int>, b1: int, b2: int, a1: seq<int>, a2: seq<int>)\n  {\n    RootObligation.Relational(requests, b1, b2, a1, a2)\n  }\n",
+      "sourceTs": "//@ backend dafny\n\nexport interface AllocationInput {\n  requests: number[];\n  budget: number;\n}\n\nexport function sumRequests(requests: number[]): number {\n  //@ verify\n  //@ requires forall(i, 0 <= i && i < requests.length ==> requests[i] >= 0)\n  //@ decreases requests.length\n  if (requests.length === 0) return 0;\n  return requests[0] + sumRequests(requests.slice(1));\n}\n\nexport function shareRec(requests: number[], share: number): number[] {\n  //@ verify\n  //@ requires share >= 0\n  //@ requires forall(i, 0 <= i && i < requests.length ==> requests[i] >= 0)\n  //@ decreases requests.length\n  if (requests.length === 0) return [];\n  const req = requests[0];\n  const give = req <= share ? req : share;\n  return [give].concat(shareRec(requests.slice(1), share));\n}\n\nexport function allocate(input: AllocationInput): number[] {\n  //@ verify\n  //@ requires input.budget >= 0\n  //@ requires forall(i, 0 <= i && i < input.requests.length ==> input.requests[i] >= 0)\n  if (sumRequests(input.requests) <= input.budget) return input.requests;\n  if (input.requests.length === 0) return [];\n  const share = Math.floor(input.budget / input.requests.length);\n  return shareRec(input.requests, share);\n}\n",
+      "proofDfy": "\nlemma Lemma_SumRequests(requests: seq<int>)\n  requires RootObligation.ValidRequests(requests)\n  ensures sumRequests(requests) == RootObligation.Sum(requests)\n  decreases |requests|\n{\n  if |requests| > 0 {\n    Lemma_SumRequests(requests[1..]);\n  }\n}\n\nlemma Lemma_ShareBounded(requests: seq<int>, share: int)\n  requires share >= 0 && RootObligation.ValidRequests(requests)\n  ensures var a := shareRec(requests, share);\n          |a| == |requests| && forall i :: 0 <= i < |requests| ==> 0 <= a[i] <= requests[i]\n  decreases |requests|\n{ if |requests| > 0 { Lemma_ShareBounded(requests[1..], share); } }\n\nlemma Lemma_ShareSum(requests: seq<int>, share: int)\n  requires share >= 0 && RootObligation.ValidRequests(requests)\n  ensures RootObligation.Sum(shareRec(requests, share)) <= share * |requests|\n  decreases |requests|\n{\n  if |requests| > 0 {\n    var give := if requests[0] <= share then requests[0] else share;\n    Lemma_ShareSum(requests[1..], share);\n  }\n}\n\nlemma Lemma_ShareMonotonic(requests: seq<int>, share1: int, share2: int)\n  requires 0 <= share1 <= share2 && RootObligation.ValidRequests(requests)\n  ensures var a1 := shareRec(requests, share1);\n          var a2 := shareRec(requests, share2);\n          |a1| == |requests| && |a2| == |requests| &&\n          forall i :: 0 <= i < |requests| ==> a1[i] <= a2[i]\n  decreases |requests|\n{ if |requests| > 0 { Lemma_ShareMonotonic(requests[1..], share1, share2); } }\n\nlemma Lemma_FloorDivMonotonic(a: int, b: int, n: int)\n  requires 0 <= a <= b && n > 0\n  ensures JSFloorDiv(a, n) <= JSFloorDiv(b, n)\n{\n  var qa := a / n;\n  var qb := b / n;\n  assert JSFloorDiv(a, n) == qa && JSFloorDiv(b, n) == qb;\n  if qa > qb { assert (qb + 1) * n <= qa * n; assert false; }\n}\n\nlemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)\n  requires RootObligation.ValidRequests(requests) && budget >= 0\n  ensures NextSpec.Pointwise(requests, budget, allocate(AllocationInput(requests, budget)))\n{\n  Lemma_SumRequests(requests);\n  if sumRequests(requests) <= budget {\n    assert RootObligation.Sum(requests) <= budget;\n    assert allocate(AllocationInput(requests, budget)) == requests;\n  } else if |requests| == 0 {\n    assert allocate(AllocationInput(requests, budget)) == [];\n  } else {\n    var share := JSFloorDiv(budget, |requests|);\n    assert share >= 0;\n    Lemma_ShareBounded(requests, share);\n    Lemma_ShareSum(requests, share);\n    assert share * |requests| <= budget;\n  }\n}\n\nlemma ProveSatisfiesNext_Relational(requests: seq<int>, b1: int, b2: int)\n  requires RootObligation.ValidRequests(requests) && 0 <= b1 <= b2\n  ensures NextSpec.Relational(\n    requests, b1, b2,\n    allocate(AllocationInput(requests, b1)),\n    allocate(AllocationInput(requests, b2))\n  )\n{\n  if |requests| > 0 {\n    Lemma_SumRequests(requests);\n    var s1 := JSFloorDiv(b1, |requests|);\n    var s2 := JSFloorDiv(b2, |requests|);\n    Lemma_FloorDivMonotonic(b1, b2, |requests|);\n    Lemma_ShareMonotonic(requests, s1, s2);\n  }\n}\n",
+      "durationMs": 1480,
+      "outcome": {
+        "ok": false,
+        "genId": 2,
+        "stage": "rejected_preboot",
+        "reason": "[dafny_verify] /var/folders/3d/zmzv6_gs7zv67pg3stcgb37m0000gr/T/theseus-pcc-jeQez0/candidate.dfy(128,20): Error: a postcondition could not be proved on this return path\n    |\n128 |   if |requests| > 0 {\n    |                     ^\n\n/var/folders/3d/zmzv6_gs7zv67pg3stcgb37m0000gr/T/theseus-pcc-jeQez0/candidate.dfy(122,29): Related location: this is the postcondition that could not be proved\n    |\n122 |   ensures NextSpec.Relational(\n    |                              ^\n\n/var/folders/3d/zmzv6_gs7zv67pg3stcgb37m0000gr/T/theseus-pcc-jeQez0/next_spec.dfy(14,29): Related location: this proposition could not be proved\n   |\n14 |     RootObligation.Relational(requests, b1, b2, a1, a2)\n   |                              ^\n\n\nDafny program verifier finished with 29 verified, 1 error"
+      }
+    },
+    {
+      "turn": 3,
+      "attempt": 2,
+      "name": "alloc-saturating",
+      "specName": "P1: satisfy all demand whenever budget covers it",
+      "specDfy": "\n  predicate Pointwise(requests: seq<int>, budget: int, alloc: seq<int>)\n  {\n    RootObligation.Pointwise(requests, budget, alloc) &&\n    (RootObligation.Sum(requests) <= budget ==> alloc == requests)\n  }\n\n  predicate Relational(requests: seq<int>, b1: int, b2: int, a1: seq<int>, a2: seq<int>)\n  {\n    RootObligation.Relational(requests, b1, b2, a1, a2)\n  }\n",
+      "sourceTs": "//@ backend dafny\n\nexport interface AllocationInput {\n  requests: number[];\n  budget: number;\n}\n\nexport function sumRequests(requests: number[]): number {\n  //@ verify\n  //@ requires forall(i, 0 <= i && i < requests.length ==> requests[i] >= 0)\n  //@ decreases requests.length\n  if (requests.length === 0) return 0;\n  return requests[0] + sumRequests(requests.slice(1));\n}\n\nexport function shareRec(requests: number[], share: number): number[] {\n  //@ verify\n  //@ requires share >= 0\n  //@ requires forall(i, 0 <= i && i < requests.length ==> requests[i] >= 0)\n  //@ decreases requests.length\n  if (requests.length === 0) return [];\n  const req = requests[0];\n  const give = req <= share ? req : share;\n  return [give].concat(shareRec(requests.slice(1), share));\n}\n\nexport function allocate(input: AllocationInput): number[] {\n  //@ verify\n  //@ requires input.budget >= 0\n  //@ requires forall(i, 0 <= i && i < input.requests.length ==> input.requests[i] >= 0)\n  if (sumRequests(input.requests) <= input.budget) return input.requests;\n  if (input.requests.length === 0) return [];\n  const share = Math.floor(input.budget / input.requests.length);\n  return shareRec(input.requests, share);\n}\n",
+      "proofDfy": "\nlemma Lemma_SumRequests(requests: seq<int>)\n  requires RootObligation.ValidRequests(requests)\n  ensures sumRequests(requests) == RootObligation.Sum(requests)\n  decreases |requests|\n{\n  if |requests| > 0 { Lemma_SumRequests(requests[1..]); }\n}\n\nlemma Lemma_ShareBounded(requests: seq<int>, share: int)\n  requires share >= 0 && RootObligation.ValidRequests(requests)\n  ensures var a := shareRec(requests, share);\n          |a| == |requests| && forall i :: 0 <= i < |requests| ==> 0 <= a[i] <= requests[i]\n  decreases |requests|\n{ if |requests| > 0 { Lemma_ShareBounded(requests[1..], share); } }\n\nlemma Lemma_ShareSum(requests: seq<int>, share: int)\n  requires share >= 0 && RootObligation.ValidRequests(requests)\n  ensures RootObligation.Sum(shareRec(requests, share)) <= share * |requests|\n  decreases |requests|\n{\n  if |requests| > 0 {\n    var give := if requests[0] <= share then requests[0] else share;\n    Lemma_ShareSum(requests[1..], share);\n  }\n}\n\nlemma Lemma_ShareMonotonic(requests: seq<int>, share1: int, share2: int)\n  requires 0 <= share1 <= share2 && RootObligation.ValidRequests(requests)\n  ensures var a1 := shareRec(requests, share1);\n          var a2 := shareRec(requests, share2);\n          |a1| == |requests| && |a2| == |requests| &&\n          forall i :: 0 <= i < |requests| ==> a1[i] <= a2[i]\n  decreases |requests|\n{ if |requests| > 0 { Lemma_ShareMonotonic(requests[1..], share1, share2); } }\n\nlemma Lemma_FloorDivMonotonic(a: int, b: int, n: int)\n  requires 0 <= a <= b && n > 0\n  ensures JSFloorDiv(a, n) <= JSFloorDiv(b, n)\n{\n  var qa := a / n;\n  var qb := b / n;\n  assert JSFloorDiv(a, n) == qa && JSFloorDiv(b, n) == qb;\n  if qa > qb { assert (qb + 1) * n <= qa * n; assert false; }\n}\n\nlemma Lemma_AllocateBounded(requests: seq<int>, budget: int)\n  requires RootObligation.ValidRequests(requests) && budget >= 0\n  ensures var a := allocate(AllocationInput(requests, budget));\n          |a| == |requests| && forall i :: 0 <= i < |requests| ==> 0 <= a[i] <= requests[i]\n{\n  Lemma_SumRequests(requests);\n  if RootObligation.Sum(requests) <= budget {\n    assert allocate(AllocationInput(requests, budget)) == requests;\n  } else if |requests| > 0 {\n    Lemma_ShareBounded(requests, JSFloorDiv(budget, |requests|));\n  }\n}\n\nlemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)\n  requires RootObligation.ValidRequests(requests) && budget >= 0\n  ensures NextSpec.Pointwise(requests, budget, allocate(AllocationInput(requests, budget)))\n{\n  Lemma_SumRequests(requests);\n  if RootObligation.Sum(requests) <= budget {\n    assert allocate(AllocationInput(requests, budget)) == requests;\n    assert RootObligation.Sum(allocate(AllocationInput(requests, budget))) <= budget;\n  } else if |requests| == 0 {\n    assert allocate(AllocationInput(requests, budget)) == [];\n  } else {\n    var share := JSFloorDiv(budget, |requests|);\n    assert share >= 0;\n    Lemma_ShareBounded(requests, share);\n    Lemma_ShareSum(requests, share);\n    assert share * |requests| <= budget;\n  }\n}\n\nlemma ProveSatisfiesNext_Relational(requests: seq<int>, b1: int, b2: int)\n  requires RootObligation.ValidRequests(requests) && 0 <= b1 <= b2\n  ensures NextSpec.Relational(\n    requests, b1, b2,\n    allocate(AllocationInput(requests, b1)),\n    allocate(AllocationInput(requests, b2))\n  )\n{\n  Lemma_SumRequests(requests);\n  Lemma_AllocateBounded(requests, b1);\n  Lemma_AllocateBounded(requests, b2);\n  if |requests| > 0 && RootObligation.Sum(requests) > b2 {\n    var s1 := JSFloorDiv(b1, |requests|);\n    var s2 := JSFloorDiv(b2, |requests|);\n    assert sumRequests(requests) > b2;\n    Lemma_FloorDivMonotonic(b1, b2, |requests|);\n    Lemma_ShareMonotonic(requests, s1, s2);\n  }\n}\n",
+      "durationMs": 2656,
+      "outcome": {
+        "ok": true,
+        "genId": 3,
+        "stage": "committed"
+      }
+    }
+  ],
+  "turns": [
+    {
+      "turn": 1,
+      "toolCalls": [
+        "inspect_system",
+        "run_allocation",
+        "run_allocation"
+      ],
+      "textPreview": ""
+    },
+    {
+      "turn": 2,
+      "toolCalls": [
+        "propose_ratchet"
+      ],
+      "textPreview": ""
+    },
+    {
+      "turn": 3,
+      "toolCalls": [
+        "propose_ratchet"
+      ],
+      "textPreview": ""
+    }
+  ]
+}
