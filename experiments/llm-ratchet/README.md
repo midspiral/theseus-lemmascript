@@ -8,7 +8,7 @@ An experimental case study in reasonable reflection built on **untouched `src/`*
 
 > Given a live counterexample where an implementation satisfies its current specification yet misbehaves in production, can an LLM **discover and formalize a strictly stronger specification**, synthesize a replacement implementation + zero-axiom Dafny proof, and pass Theseus's immutable metalevel (`preBootGate` + `shadowGate`) — and can it then discover the inadequacy of **its own previously discovered specification**?
 
-Because the prompt supplies the concrete live counterexample and asks for a stronger general specification (while withholding all target formulas and algorithms), we frame this as **LLM-guided specification discovery from a supplied counterexample**.
+Because the prompt supplies the concrete live counterexample and asks for a stronger general specification (while withholding all target formulas and algorithms), we frame this as **LLM-guided specification discovery from a supplied counterexample**. In [`live-ratchet.ts`](./live-ratchet.ts), the LLM loop runs in the outer host script as an external proposer submitting candidates into `Vessel` via `agent.proposeCandidate` (`cap.call("evolve", ...)`); `preBootGate`, `shadowGate`, atomic swap, anti-downgrade lockout, durable session cells, and rollback all execute inside Theseus.
 
 ## Recorded Trials (`gpt-6-luna`, `/v1/responses`)
 
@@ -17,11 +17,11 @@ Because the prompt supplies the concrete live counterexample and asks for a stro
 | [`ratchet-trial-2026-12-27T03-39-59-389Z.md`](./runs/ratchet-trial-2026-12-27T03-39-59-389Z.md) | **Stage 1 (`P0 -> P1_LLM`)** `[1,1,10], 12 -> [1,1,4]` | `medium` | 2 (89s) | **Committed Gen 3** | Discovered an unexpected **intermediate** spec `P1_LLM`: `Sum(requests) <= budget ==> alloc == requests` (generalizes to `[2,2,10], 14`, permanently locks out `equal-share-v3`, yet leaves scarce-budget waste untouched). Byte-identical spec & TS across both attempts; repaired proof on Attempt 2. |
 | [`ratchet-stage2-2026-12-27T03-49-22-838Z.md`](./runs/ratchet-stage2-2026-12-27T03-49-22-838Z.md) | **Stage 2 (`P1_LLM -> P2_LLM`)** `[1,5,10], 15 -> [1,5,5]` | `medium` | 9 (4m16s) | Not admitted | Independently discovered exact Work Conservation (`P2_LLM`), then pivoted to single-pass `fillRec` which regressed Stage 1 on `[10,1,1], 12 -> [4,1,1]` — caught and blocked by Dafny before Worker boot. |
 | [`ratchet-stage2-2026-12-27T03-54-41-941Z.md`](./runs/ratchet-stage2-2026-12-27T03-54-41-941Z.md) | **Stage 2 (`P1_LLM -> P2_LLM`)** `[1,5,10], 15 -> [1,5,5]` | `medium` | 8 (6m06s) | Not admitted | Discovered `P2_LLM`, wrote two-phase `equal-share + greedy-fill` passing every pointwise & empirical fairness check yet violating 2-safety monotonicity (`[10,10,10]`, budget `5 -> 6` cuts requester 0 from `3` to `2`) — caught by Dafny before Worker boot. |
-| [`ratchet-stage2-2026-12-27T04-10-32-753Z.md`](./runs/ratchet-stage2-2026-12-27T04-10-32-753Z.md) | **Stage 2 (`P1_LLM -> P2_LLM`)** `[1,1,10], 11 -> [1,1,3]` | `high` | 10 (11m11s) | **Committed Gen 12** | Independently formulated exact Work Conservation (`P2_LLM`), invented cursor-advancing round-robin `alloc-cyclic-saturate` + forward-induction monotonicity proof (`48 verified, 0 errors, 0 assumes` in 2.6s), passed **7/7** held-out spec generalization checks, **0 waste** on all 9 live workloads, **4/4** anti-downgrade lockouts (locking out its own Stage-1 code under untouched `preBootGate`), preserved Session 1 history, and allowed host `rollback()` to `P1_LLM` (re-admitting Stage 1's `alloc-saturating`). |
+| [`ratchet-stage2-2026-12-27T04-10-32-753Z.md`](./runs/ratchet-stage2-2026-12-27T04-10-32-753Z.md) | **Stage 2 (`P1_LLM -> P2_LLM`)** `[1,1,10], 11 -> [1,1,3]` | `high` | 10 (11m11s) | **Committed Gen 12** | Independently formulated exact Work Conservation (`P2_LLM`), invented cursor-advancing round-robin `alloc-cyclic-saturate` + forward-induction monotonicity proof (`48 verified, 0 errors, 0 assumes` in 2.6s), passed **7/7** waste regression checks (2 supplied + 5 unseen), **0 waste** on all 9 live workloads, **4/4** anti-downgrade lockouts (locking out its own Stage-1 code under untouched `preBootGate`), preserved Session 1 history, and allowed host `rollback()` to `P1_LLM` (re-admitting Stage 1's `alloc-saturating`). |
 
 Across the two failed `medium` Stage-2 runs (17 proposals total), independent analysis separated three distinct capabilities:
 - **Discovering a missing specification:** 16/17 proposals were formally equivalent in Dafny to exact Work Conservation.
-- **Synthesizing a sound implementation:** 15/17 passed all 3 empirical `shadowGate` probes, yet only 6/17 passed a 14,500-input behavioral & monotonicity sweep — 9 empirically passing proposals carried subtle universal or 2-safety bugs blocked by `preBootGate`.
+- **Synthesizing a sound implementation:** 15/17 passed all 3 empirical `shadowGate` probes, yet **11 of those 15** failed a 14,500-input behavioral & monotonicity sweep (6/17 passed the full behavioral sweep overall, including 2 that failed fairness) — every buggy proposal was blocked by `preBootGate` before any Worker booted.
 - **Constructing machine-checked evidence:** 0/17 in the two `medium` runs; admitted on Attempt 10 of the `high` run (where Attempts 9 and 10 had byte-identical TypeScript and specs, differing by a single additional postcondition line on `Lemma_FirstAvailable`).
 
 ### Consequence & Methodological Caveat
@@ -32,6 +32,8 @@ Across the two failed `medium` Stage-2 runs (17 proposals total), independent an
 ## Offline Verification (No API Key Required)
 
 Every recorded trial in [`runs/`](./runs/) contains the complete verbatim `specDfy`, `sourceTs`, and `proofDfy` for every attempt. You can independently replay the Stage-1 (`Gen 3`) and Stage-2 (`Gen 12`) winners through the real `preBootGate` (`lsc` + Dafny `--verify-included-files`) offline:
+
+*(Solver note: `npm run verify` and `npm run demo` pass on stock Dafny 4.11's bundled Z3, whereas replaying the verbatim unedited Stage-1 LLM proof below may require Z3 4.14.1 on some Dafny 4.11 installations — pass `DAFNY_SOLVER_PATH=/path/to/z3` if Stage 1 times out.)*
 
 ```bash
 node -e '
