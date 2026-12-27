@@ -86,7 +86,7 @@ To attach proof-carrying obligations to a new protocol `proto:my-policy` **witho
 ## 4. Verification Commands
 
 ```bash
-npm run typecheck       # TypeScript strict typecheck across src/, examples/, tests/
+npm run typecheck       # TypeScript strict typecheck across src/, examples/, tests/, experiments/llm-ratchet/
 npm run verify:dafny    # lsc gen-check + axiom check + dafny verify proofs/src/kernel.dfy
 npm run verify:quint    # lemmascript-quint check + Quint sim + 3 negative controls
 npm run verify:tlc      # Exhaustive TLC (20.5M states) + 3 TLC negative controls
