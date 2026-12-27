@@ -116,9 +116,9 @@ npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (
 
 ## 5. Trusted Computing Base (TCB)
 
-Running the exact verified TypeScript in Node 24 eliminates manual JS↔Dafny porting drift, **not** the entire translation gap. The TCB includes:
-- Semantic correspondence between Node 24 JS/IEEE-754 numbers (`|n| <= 2^53 - 1`) and LemmaScript's unbounded Dafny `int`/`seq<int>` translation (`lsc gen` / `lsc gen-check`).
-- Dafny, Z3, Quint, TLC, and the application-level static purity/axiom audit in `examples/allocator/proof-gate.ts`.
-- Node 24 Worker Thread isolation and the host control plane in `src/vessel.ts`.
+Running the exact verified TypeScript in Node 24 eliminates manual JS↔Dafny porting drift, **not** the translation gap. The TCB includes:
+- **LemmaScript's translation and modeling assumptions (`lsc gen` / `lsc gen-check`):** LemmaScript verifies a value-oriented mathematical model (e.g., unbounded `int` and immutable values) rather than full ECMAScript/IEEE-754 semantics — see [LemmaScript `MODEL.md`](https://github.com/midspiral/LemmaScript/blob/main/MODEL.md) for the exact discrepancies and ongoing limitations.
+- **Verification and audit tooling:** Dafny, Z3, Quint, TLC, and the application-level static purity/axiom audit in [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts).
+- **Runtime and host control plane:** Node 24 Worker Thread isolation and [`src/vessel.ts`](./src/vessel.ts).
 
 See [`TUTORIAL.md`](./TUTORIAL.md) for a step-by-step code walkthrough and three concrete execution traces.
