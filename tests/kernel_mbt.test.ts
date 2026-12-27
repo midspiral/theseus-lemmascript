@@ -65,8 +65,19 @@ function buildProbeBlueprint(channelName: string): Blueprint {
             const ch = new BroadcastChannel(${JSON.stringify(channelName)});
             return await new Promise((resolve, reject) => {
               const finish = (fn, arg) => { ch.close(); fn(arg); };
-              ch.onmessage = (ev) => {
-                if (ev.data?.release === payload.slotKey) finish(resolve, { genId: cap.genId });
+              ch.onmessage = async (ev) => {
+                if (ev.data?.release === payload.slotKey) {
+                  finish(resolve, { genId: cap.genId });
+                } else if (ev.data?.writeCell === payload.slotKey) {
+                  let ok = false;
+                  try {
+                    await cap.call("cell.set", { sessionId: cap.sessionId, name: "mbt-probe", value: ev.data.val });
+                    ok = true;
+                  } catch {
+                    ok = false;
+                  }
+                  ch.postMessage({ ackWrite: ev.data.reqId, ok });
+                }
               };
               cap.signal.addEventListener("abort", () => finish(reject, new Error("aborted")), { once: true });
               ch.postMessage({ registered: payload.slotKey, genId: cap.genId });
@@ -81,13 +92,31 @@ function buildProbeBlueprint(channelName: string): Blueprint {
   };
 }
 
+interface ActiveSlot {
+  stepId: number;
+  invokeId: number;
+  specInvId: number;
+  genId: number;
+  aborting: boolean;
+  abort: () => void;
+  promise: Promise<unknown>;
+  slotKey: string;
+}
+
 function createLiveWorkerDriver() {
   let vessel: Vessel | null = null;
   let channel: BroadcastChannel | null = null;
   let bp!: Blueprint;
+  let nextSpecInvId = 1;
+  let nextReqId = 1;
+  let liveEffectChecks = 0;
+
   const regWaiters = new Map<string, () => void>();
   const regDone = new Set<string>();
-  const activeSteps = new Map<number, { abort: () => void; promise: Promise<unknown>; slotKey: string }>();
+  const writeWaiters = new Map<number, (ok: boolean) => void>();
+  const activeSteps = new Map<number, ActiveSlot>();
+  // Tracks active spec invokeId -> { implInvokeId, slot? } in Quint's `invs` list order
+  const specInvs: Array<{ specInvId: number; implInvokeId: number; stepId: number; genId: number; shadow: boolean }> = [];
 
   let pendingEvolve: Promise<unknown> | null = null;
   let preBootEntered: (() => void) | null = null;
@@ -109,7 +138,15 @@ function createLiveWorkerDriver() {
     shadowResolve = null;
   };
 
+  const removeSpecInvsBy = (pred: (x: (typeof specInvs)[number]) => boolean) => {
+    for (let i = specInvs.length - 1; i >= 0; i--) {
+      if (pred(specInvs[i])) specInvs.splice(i, 1);
+    }
+  };
+
   return {
+    getLiveEffectChecks: () => liveEffectChecks,
+
     async step(action: string, picks: Record<string, unknown>) {
       switch (action) {
         case "init": {
@@ -117,19 +154,25 @@ function createLiveWorkerDriver() {
           if (channel) channel.close();
           regWaiters.clear();
           regDone.clear();
+          writeWaiters.clear();
           activeSteps.clear();
+          specInvs.length = 0;
+          nextSpecInvId = 1;
           pendingEvolve = null;
           resetGates();
 
-          const chName = `essence-mbt-${++channelSeq}`;
+          const chName = `theseus-mbt-${++channelSeq}`;
           bp = buildProbeBlueprint(chName);
           channel = new BroadcastChannel(chName);
           channel.onmessage = (ev) => {
-            const msg = ev.data as { registered?: string };
+            const msg = ev.data as { registered?: string; ackWrite?: number; ok?: boolean };
             if (msg?.registered) {
               regDone.add(msg.registered);
               regWaiters.get(msg.registered)?.();
               regWaiters.delete(msg.registered);
+            } else if (typeof msg?.ackWrite === "number") {
+              writeWaiters.get(msg.ackWrite)?.(Boolean(msg.ok));
+              writeWaiters.delete(msg.ackWrite);
             }
           };
 
@@ -158,31 +201,48 @@ function createLiveWorkerDriver() {
         case "stageGeneration": {
           resetGates();
           const baseGenId = Number(picks.baseId ?? vessel!.getActiveGenId());
+          const specOriginId = Number(picks.originId ?? -1);
+          const mappedOrigin =
+            specOriginId >= 0
+              ? specInvs.find(x => x.specInvId === specOriginId)?.implInvokeId
+              : -1;
           pendingEvolve = vessel!.evolve({
             proposerCaps: new Set(["cap:state-read", "cap:state-write", EVOLVE_CAP]),
             blueprint: bp,
             baseGenId,
+            ...(mappedOrigin !== undefined && mappedOrigin >= 0 ? { originInvokeId: mappedOrigin } : {}),
           });
           await preBootPromise;
           return;
         }
 
         case "passPreBoot":
-          // Keep preBootGate paused until Quint explicitly chooses `beginShadow` or `abortSwap`.
           return;
 
         case "beginShadow": {
           assert.ok(preBootResolve, "Expected paused preBootGate before beginShadow");
+          const candId = vessel!.getSwapPhase().tag === "staged"
+            ? (vessel!.getSwapPhase() as { tag: "staged"; candidateId: number }).candidateId
+            : -1;
           const resolve = preBootResolve;
           preBootResolve = null;
           resolve({ ok: true });
           await shadowPromise;
+          specInvs.push({
+            specInvId: nextSpecInvId++,
+            implInvokeId: -1,
+            stepId: -1,
+            genId: candId,
+            shadow: true,
+          });
           return;
         }
 
-        case "passShadow":
-          // Keep shadowGate paused until Quint explicitly chooses `commitGeneration` or `abortSwap`.
+        case "passShadow": {
+          const sw = vessel!.getSwapPhase();
+          if (sw.tag === "shadow") removeSpecInvsBy(x => x.genId === sw.candidateId);
           return;
+        }
 
         case "commitGeneration": {
           assert.ok(shadowResolve && pendingEvolve, "Expected paused shadowGate before commit");
@@ -195,6 +255,8 @@ function createLiveWorkerDriver() {
         }
 
         case "abortSwap": {
+          const sw = vessel!.getSwapPhase();
+          if (sw.tag !== "idle") removeSpecInvsBy(x => x.genId === sw.candidateId);
           if (preBootResolve) {
             const r = preBootResolve;
             preBootResolve = null;
@@ -218,13 +280,34 @@ function createLiveWorkerDriver() {
           const handle = vessel!.runStep(sess, { moduleId: "probe", exportName: "hold" }, { slotKey });
           handle.promise.catch(() => {});
           await reg;
-          activeSteps.set(handle.step.stepId, { abort: handle.abort, promise: handle.promise, slotKey });
+          const specInvId = nextSpecInvId++;
+          activeSteps.set(handle.step.stepId, {
+            stepId: handle.step.stepId,
+            invokeId: handle.invokeId,
+            specInvId,
+            genId: handle.step.genId,
+            aborting: false,
+            abort: handle.abort,
+            promise: handle.promise,
+            slotKey,
+          });
+          specInvs.push({
+            specInvId,
+            implInvokeId: handle.invokeId,
+            stepId: handle.step.stepId,
+            genId: handle.step.genId,
+            shadow: false,
+          });
           return;
         }
 
         case "abortStep": {
           const sid = Number(picks.sid);
-          activeSteps.get(sid)?.abort();
+          const slot = activeSteps.get(sid);
+          if (slot) {
+            slot.aborting = true;
+            slot.abort();
+          }
           return;
         }
 
@@ -235,6 +318,7 @@ function createLiveWorkerDriver() {
             channel!.postMessage({ release: entry.slotKey });
             await entry.promise;
             activeSteps.delete(sid);
+            removeSpecInvsBy(x => x.stepId === sid);
           }
           return;
         }
@@ -250,8 +334,25 @@ function createLiveWorkerDriver() {
         }
 
         case "finishReclaim":
-        case "attemptLiveEffect":
           return;
+
+        case "attemptLiveEffect": {
+          // Exercise a real `cell.set` probe from the chosen live Worker step when non-aborting!
+          const idx = Number(picks.idx);
+          const target = specInvs[idx];
+          if (target && !target.shadow && target.stepId >= 0) {
+            const slot = activeSteps.get(target.stepId);
+            if (slot && !slot.aborting) {
+              const reqId = nextReqId++;
+              const ack = new Promise<boolean>(r => { writeWaiters.set(reqId, r); });
+              channel!.postMessage({ writeCell: slot.slotKey, reqId, val: reqId });
+              const ok = await ack;
+              assert.equal(ok, true, "Authorized live Worker step cell.set must succeed");
+              liveEffectChecks++;
+            }
+          }
+          return;
+        }
       }
     },
 
@@ -277,7 +378,7 @@ function createLiveWorkerDriver() {
   };
 }
 
-test("Live Quint MBT: real Node 24 Worker Vessel conforms to specs/kernel.qnt across 40 traces", async () => {
+test("Live Quint MBT: real Node 24 Worker Vessel conforms to specs/kernel.qnt across 40 traces (incl. origin-bound swaps & live cell.set)", async () => {
   const drivers: Array<ReturnType<typeof createLiveWorkerDriver>> = [];
   try {
     const report = await runQuintMBT<ProjectedState>({
@@ -301,6 +402,7 @@ test("Live Quint MBT: real Node 24 Worker Vessel conforms to specs/kernel.qnt ac
         "finishStep",
         "rollbackGeneration",
         "beginReclaim",
+        "attemptLiveEffect",
       ],
       createDriver: () => {
         const d = createLiveWorkerDriver();
@@ -311,8 +413,10 @@ test("Live Quint MBT: real Node 24 Worker Vessel conforms to specs/kernel.qnt ac
     });
     assert.equal(report.tracesReplayed, 40);
     assert.ok(report.totalSteps >= 400);
+    const totalLiveEffects = drivers.reduce((acc, d) => acc + d.getLiveEffectChecks(), 0);
+    assert.ok(totalLiveEffects > 0, "Expected live Worker cell.set probes to execute during MBT");
     console.log(
-      `[MBT essence live-workers] ${report.tracesReplayed} traces, ${report.totalSteps} steps, actions:`,
+      `[MBT live-workers] ${report.tracesReplayed} traces, ${report.totalSteps} steps, ${totalLiveEffects} live cell.set probes, actions:`,
       report.actionCounts,
     );
   } finally {

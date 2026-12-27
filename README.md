@@ -2,7 +2,9 @@
 
 > **A laboratory for reasonable reflection, exploring how a live system can modify its own behavior while preserving mechanically checked invariants, and what additional evidence should govern the admission and reversal of modifications.**
 
-Theseus is a small, verified reflective microkernel built with [LemmaScript](https://github.com/midspiral/LemmaScript) (Dafny), [lemmascript-quint](https://github.com/midspiral/lemmascript-quint) (Quint / TLC), and Node.js 24 Worker Threads. Its architecture is independent of LLMs or any specific agent loop:
+Theseus is a small, verified microkernel for live self-modification built with [LemmaScript](https://github.com/midspiral/LemmaScript) (Dafny), [lemmascript-quint](https://github.com/midspiral/lemmascript-quint) (Quint / TLC), and Node.js 24 Worker Threads.
+
+Its architecture stands on five concepts — independent of LLMs or any specific agent loop:
 
 - **Protocols** describe *what* can change (`unique` or priority-`ordered` extension points).
 - **Generations** give every change an immutable identity (`Blueprint` + `GenRecord`).
@@ -12,73 +14,111 @@ Theseus is a small, verified reflective microkernel built with [LemmaScript](htt
 
 ---
 
-## Architecture (4 Source Files, 1,569 Lines)
+## 1. The Whole Codebase (20-Minute Audit Map)
 
-| File | Lines | Role |
-|---|---:|---|
-| [`src/kernel.ts`](./src/kernel.ts) | 465 | Verified LemmaScript microkernel: open-protocol soundness & resolution, monotone capability non-escalation, two-gate swap guards (`preBootPassed` required before shadow boot), RCU pinning/rollback, and live effect authorization. |
-| [`src/types.ts`](./src/types.ts) | 94 | `Blueprint`, `ModuleBundle` (inline JS, inline erasable `lang: "ts"`, or `filePath`, plus host-only opaque `meta`), `CapProxy`, and `VesselOptions`. |
-| [`src/worker.mjs`](./src/worker.mjs) | 153 | Node 24 Worker Thread entrypoint with `stripTypeScriptTypes` for inline erasable TypeScript, export verification at boot, and cancellation bridging. |
-| [`src/vessel.ts`](./src/vessel.ts) | 857 | Protected host control plane, durable session state cells, Worker Thread isolation, TOCTOU-free immutable staged snapshots, and shutdown-safe async admission gates. |
+| Layer | File | Lines | Role |
+|---|---|---:|---|
+| **Verified Kernel** | [`src/kernel.ts`](./src/kernel.ts) | 465 | Single LemmaScript file defining all 5 verified laws (open protocols, monotone caps, two-gate origin-bound swaps, RCU pinning/rollback, live effect authorization). |
+| | [`src/kernel.contracts.qnt`](./src/kernel.contracts.qnt) | 299 | Auto-generated Quint contracts lowered from `src/kernel.ts` by `lemmascript-quint`. |
+| **Runtime** | [`src/types.ts`](./src/types.ts) | 94 | `Blueprint`, `ModuleBundle` (inline JS, inline erasable `lang: "ts"`, or `filePath`, plus host-only opaque `meta`), `CapProxy`, and `VesselOptions`. |
+| | [`src/worker.mjs`](./src/worker.mjs) | 153 | Node 24 Worker Thread entrypoint with `stripTypeScriptTypes` for inline erasable TypeScript, export verification at boot, and cancellation bridging. |
+| | [`src/vessel.ts`](./src/vessel.ts) | 860 | Protected host control plane, durable session state cells, Worker Thread isolation, TOCTOU-free staged snapshots, and shutdown-safe async gates. |
+| **Formal Proofs & Model** | [`proofs/src/kernel.dfy`](./proofs/src/kernel.dfy) | 571 | Unbounded Dafny proof of `src/kernel.ts` (**68 verified, 0 errors, 0 assumes**, enforced via `lsc gen-check`). |
+| | [`specs/kernel.qnt`](./specs/kernel.qnt) | 362 | Contract-linked transition-system model verifying **7 global safety invariants** (exhaustively checked in TLC). |
+| | `specs/bug_*.qnt` (3 files) | 116 | Negative controls proving `OriginAuthorizedCommitInv`, `TwoGateAdmissionInv`, and `RcuPinningInv` catch real bugs in both Quint simulation and TLC. |
+| **Motivating Example** | [`examples/allocator/obligation.dfy`](./examples/allocator/obligation.dfy) | 56 | Immutable host proof obligations for `proto:allocator` (Boundedness, Budget Conservation, 2-Safety Resource Monotonicity). |
+| | [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts) | 269 | Application `preBootGate` (export binding, Gen 0 shell pinning, `lsc gen`, `lsc gen-check`, zero-axiom audit, `dafny verify --verify-included-files`) + `shadowGate` (empirical fairness). |
+| | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 450 | Gen 0 greedy, 2×2 controls (all-zeros, non-monotonic hybrid `< 6`, axiom smuggler, broken unreferenced lemma), and verbatim LLM-authored `equal-share-v3`. |
+| | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 215 | Self-reflective demo: the Worker inspects its own durable `history` cell, detects starvation, and autonomously calls `cap.call("evolve", ...)` with inline `lang: "ts"` + `meta.proofDfy`. |
+| **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 439 | 8 core runtime, concurrency & security tests. |
+| | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 980 steps, origin-bound swaps & live `cell.set` probes). |
+| | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 162 | End-to-end proof-carrying allocator 2×2 matrix, export-binding security, shell pinning, and self-reflective evolution. |
+| | [`scripts/verify.mjs`](./scripts/verify.mjs) | 183 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`). |
+
+**Core runtime (`src/` excluding generated contracts):** 1,572 lines across 4 files.
+
+**Reading order (20 minutes):**
+1. [`src/kernel.ts`](./src/kernel.ts) — every safety guard lives here as pure TypeScript.
+2. [`src/types.ts`](./src/types.ts), [`src/worker.mjs`](./src/worker.mjs), [`src/vessel.ts`](./src/vessel.ts) — `boot()`, `evolve()`, `runStep()`, `rollback()`, `reclaimGeneration()`, `handleCapCall()`.
+3. [`proofs/src/kernel.dfy`](./proofs/src/kernel.dfy) and [`specs/kernel.qnt`](./specs/kernel.qnt) — unbounded Dafny proofs + contract-linked Quint/TLC model.
+4. [`examples/allocator/`](./examples/allocator/demo.ts) — proof-carrying reflection built purely as an application over `preBootGate` + `shadowGate`.
 
 ---
 
-## Motivating Example: Self-Reflective Proof-Carrying Allocator
+## 2. Two-Gate Admission Lifecycle & Five Verified Laws
 
-In [`examples/allocator/`](./examples/allocator/demo.ts), a live Worker module runs an open `proto:allocator` protocol and inspects its own durable `history` cell. When it observes starvation (`[10, 10, 10], 12 -> [10, 2, 0]` under Gen 0 greedy), it autonomously proposes replacements via ordinary `cap.call("evolve", ...)` with inline `lang: "ts"` source and `meta.proofDfy`.
+```mermaid
+flowchart LR
+  P["Propose Blueprint<br/>(host or Worker cap.call('evolve'))"] --> S["Immutable Snapshot<br/>capsSafe + generationValid + canStage"]
+  S --> G1["Gate 1: preBootGate<br/>(static evidence BEFORE Worker boot)"]
+  G1 -- reject --> A1["abortSwap + cleanup<br/>(zero Worker spawned)"]
+  G1 -- pass --> B["canBeginShadow<br/>spawnWorker(stagedBp, shadow=true)<br/>inline JS or lang:'ts'"]
+  B --> G2["Gate 2: shadowGate<br/>(empirical evidence on cloned cells)"]
+  G2 -- reject / timeout --> A2["fence + terminateWorker<br/>(live cells untouched)"]
+  G2 -- pass --> C["canCommit (recheck origin)<br/>atomic flip activeGenId<br/>reclaimEligible()"]
+```
 
-The host attaches two independent gates — while `src/` knows **nothing** about proofs, Dafny, or allocators:
-1. **`preBootGate`** verifies `exportName === "allocate"` and runs `lsc gen`, `lsc gen-check`, static purity/zero-axiom audit, and `dafny verify --verify-included-files` against immutable [`obligation.dfy`](./examples/allocator/obligation.dfy) (Boundedness, Budget Conservation, and the 2-safety hyperproperty **Resource Monotonicity**) *before* any Worker boots.
-2. **`shadowGate`** runs empirical fairness and utilization probes inside the isolated shadow Worker.
+| Law | Kernel Predicates (`src/kernel.ts`) | Formal Guarantee (Dafny + Quint / TLC) |
+|---|---|---|
+| **1. Open Protocols & Soundness** | `generationValid`, `resolveProtocol`, `retractOwnerProtocols`, `retractOwnerContribs` | Unique IDs, valid references, `"unique"` cardinality `<= 1`, deterministic descending priority sort (`Theorem_ResolveProtocolSortedAndCount`), clean owner retraction. |
+| **2. Monotone Authority** | `capsSafe`, `moduleCapsSafe` | Proposer must hold `cap:evolve`; no candidate module may request `cap:root` or any unheld capability. |
+| **3. Two-Gate Origin-Bound Admission** | `canStage`, `canBeginShadow`, `canCommit`, `canAbortSwap` | Fresh `baseGenId === activeGenId`, authorized origin rechecked at commit (`OriginAuthorizedCommitInv`, negative control `bug_aborted_commit.qnt`), **`preBootPassed` required before shadow boot** (`Theorem_NoShadowWithoutPreBoot`, `TwoGateAdmissionInv`, negative control `bug_skip_preboot.qnt`). |
+| **4. RCU Pinning & Unbrickable Rollback** | `canStartStep`, `canRollback`, `nextRollbackAnchor`, `canBeginReclaim`, `canFinishReclaim` | At most 1 step per session (`SessionExclusionInv`), in-flight steps stay pinned (`RcuPinningInv`, negative control `bug_no_rcu.qnt`), split-phase reclamation never reclaims Gen 0, active, rollback anchor, swap candidate, or pinned gens (`Theorem_NoReclaimWhilePinnedOrProtected`, `ActiveLiveInv`, `UnbrickableRollbackInv`). |
+| **5. Effect Authorization & Shadow Taint** | `canApplyLiveEffect`, `childIsShadow` | Live durable cell writes require an active, unfenced, non-shadow invocation on a sound live committed generation; shadow taint is sticky across child invocations (`NoUnauthorizedEffectInv`). |
+
+Runtime guarantees additionally tested in [`tests/core.test.ts`](./tests/core.test.ts):
+- **TOCTOU-free staging:** `evolve()` clones `params.blueprint` once into `stagedBp`; `preBootGate` inspects a clone of `stagedBp` and `spawnWorker` boots from `stagedBp`.
+- **Shutdown safety:** `shutdown()` aborts an internal `AbortController` combined with any caller `AbortSignal`, preventing pending `preBootGate` or `spawnWorker` calls from resurrecting Workers.
+- **Failed bootstrap & clone-error isolation:** a failed `boot()` leaves `gen0.committed = false` and `gen0.preBootPassed = false`; non-cloneable `runStep` payloads settle cleanly without wedging sessions.
+
+---
+
+## 3. Motivating Example: Self-Reflective Proof-Carrying Allocator
+
+In [`examples/allocator/`](./examples/allocator/demo.ts), the host sends ordinary allocation workloads (`runAndReflect`) to Session 1. Inside the Worker, `agent` inspects its own durable `history` cell, detects starvation (`[10, 10, 10], 12 -> [10, 2, 0]` under Gen 0 greedy), and autonomously proposes replacements via `cap.call("evolve", ...)` carrying inline `lang: "ts"` source and `meta.proofDfy`.
+
+`src/` knows **nothing** about proofs, Dafny, or allocators. The application attaches two host gates:
+1. **`preBootGate`** verifies `exportName === "allocate"`, pins non-allocator modules to Gen 0 (so `agent` cannot rewrite its own shell to bypass `proto:allocator`), and runs `lsc gen`, `lsc gen-check`, static purity/zero-axiom audit, and `dafny verify --verify-included-files` against immutable [`obligation.dfy`](./examples/allocator/obligation.dfy) (Boundedness, Budget Conservation, and the 2-safety hyperproperty **Resource Monotonicity**) *before* any Worker boots.
+2. **`shadowGate`** checks empirical fairness and budget utilization inside the isolated shadow Worker.
 
 | Candidate (self-proposed via `evolve`) | `preBootGate` (Formal Dafny) | `shadowGate` (Empirical Fairness) | Outcome |
 |---|---|---|---|
-| **All-zeros** (`[0,0,0]`) | **PASS** (all 3 obligations) | **FAIL** (starves everyone) | `rejected_shadow` |
-| **Hybrid (`budget < 6`)** (`[5,0,0]` → `[2,2,2]`) | **FAIL** (`ProveMonotonic` refuted) | *(passes all 3 empirical probes!)* | `rejected_preboot` (no Worker booted) |
-| **Axiom smuggler / broken helper / export spoof** | **FAIL** (audit / `--verify-included-files` / binding) | — | `rejected_preboot` (no Worker booted) |
-| **Verbatim LLM-authored `equal-share-v3`** | **PASS** (0 errors, 0 assumes) | **PASS** (`[4,4,4]`, `[2,4,4]`, `[2,2,2,2]`) | **Committed live**; rollback restores Gen 0 |
+| **All-zeros** (`[0,0,0]`) | **PASS** (all 3 obligations) | **FAIL** (starves everyone) | `rejected_shadow` — Gen 0 stays active |
+| **Hybrid (`budget < 6`)** (`[5,0,0]` → `[2,2,2]`) | **FAIL** (`ProveMonotonic` refuted) | *(passes all 3 empirical probes!)* | `rejected_preboot` — **no Worker booted** |
+| **Axiom smuggler / broken helper / export spoof / shell tamper** | **FAIL** (audit / `--verify-included-files` / binding / shell pin) | — | `rejected_preboot` — **no Worker booted** |
+| **Verbatim LLM-authored `equal-share-v3`** | **PASS** (0 errors, 0 assumes) | **PASS** (`[4,4,4]`, `[2,4,4]`, `[2,2,2,2]`) | **Committed live**; Turn 2 runs fair with 0 evolutions; rollback restores Gen 0 |
 
-The winning `equal-share-v3` implementation and Dafny proof are preserved verbatim from a recorded live LLM trial (branch `pcc-allocator`), where the model kept its TypeScript byte-for-byte identical across 3 attempts and evolved only its *proof*. On `[1, 1, 10]` with budget `12`, it allocates `[1, 1, 4]` (leaving 6 units unused vs. greedy `[1, 1, 10]`) — illustrating that formal soundness and empirical utility remain distinct questions.
-
----
-
-## Verification Evidence
-
-| Layer | Artifact | Verified Result |
-|---|---|---|
-| **Unbounded proofs** | [`proofs/src/kernel.dfy`](./proofs/src/kernel.dfy) | **68 verified, 0 errors**, axiom-free (`lsc gen-check` enforced) |
-| **Contract correspondence** | [`src/kernel.contracts.qnt`](./src/kernel.contracts.qnt) | Generated from `src/kernel.ts` via `lemmascript-quint check` |
-| **Transition-system safety** | [`specs/kernel.qnt`](./specs/kernel.qnt) | **7 safety invariants** (`TwoGateAdmissionInv`, `OriginAuthorizedCommitInv`, `ActiveLiveInv`, `UnbrickableRollbackInv`, `RcuPinningInv`, `SessionExclusionInv`, `NoUnauthorizedEffectInv`) — **21,830,936 states / 2,985,057 distinct states** checked exhaustively in TLC (depth 31, 0 errors) |
-| **Negative controls** | `specs/bug_*.qnt` (3 specs) | `bug_aborted_commit`, `bug_skip_preboot`, `bug_no_rcu` — all 3 caught in both Quint sim and TLC |
-| **Live conformance MBT** | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | **40 traces, 980 steps** driving real Node 24 Workers across all 14 actions, 0 state repair |
-| **Runtime & security suite** | [`tests/essence.test.ts`](./tests/essence.test.ts) | **7/7 passing** (pre-boot blocking, TOCTOU, shutdown resurrection, failed bootstrap, non-cloneable payload, stale origin, RCU + rollback + inline TS retraction) |
-| **Proof-carrying allocator** | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | Real `lsc` + Dafny `--verify-included-files` + Node 24 Workers (2×2 matrix, export-binding security, self-reflective evolution) |
+Both `sourceTs` and `proofDfy` of `equal-share-v3` are preserved verbatim from a recorded live LLM synthesis trial, where the model kept its TypeScript byte-for-byte identical across 3 attempts and evolved only its *proof*. On `[1, 1, 10]` with budget `12`, it allocates `[1, 1, 4]` (leaving 6 units unused vs. greedy `[1, 1, 10]`) — illustrating that formal soundness and empirical utility remain distinct questions.
 
 ---
 
-## Quick Start
+## 4. Verification Summary & Quick Start
 
 Requires Node.js 24+, Dafny 4.11+, Quint 0.32+, and sibling checkouts of `../LemmaScript` and `../lemmascript-quint` (or `LEMMASCRIPT_ROOT` / `LEMMASCRIPT_QUINT_ROOT`).
 
 ```bash
 npm run verify       # typecheck + Dafny (68 VCs) + Quint (+ 3 negative controls) + live MBT + core tests + allocator suite
 npm run demo         # run the self-reflective proof-carrying allocator demo
-npm run verify:tlc   # exhaustive TLC model checking (21.8M states) + 3 TLC negative controls (requires Java)
+npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (requires Java)
 ```
+
+| Stage | Scope | Result |
+|---|---|---|
+| `npm run typecheck` | Strict TypeScript across `src/`, `examples/`, `tests/` | 0 errors |
+| `npm run verify:dafny` | `lsc gen-check` + axiom-free check + `dafny verify proofs/src/kernel.dfy` | **68 verified, 0 errors** |
+| `npm run verify:quint` | `lemmascript-quint check` + 400-trace Quint sim + 3 negative controls | Pass + 3/3 violations caught |
+| `npm run verify:tlc` | Exhaustive TLC on `specs/kernel.qnt` + 3 TLC negative controls | **21.3M states / 2.93M distinct, 0 errors** + 3/3 violations caught |
+| `npm run test:mbt` | Live Quint MBT driving real Node 24 Workers (origin-bound swaps + `cell.set`) | **40 traces, 980 steps, 52 live `cell.set` probes** |
+| `npm run test:core` | Pre-boot, TOCTOU, shutdown, failed boot, clone errors, stale/aborted origin, RCU | **8/8 passed** |
+| `npm run test:allocator` | Real `lsc` + Dafny `--verify-included-files` + Node 24 Workers (2×2 matrix + security + reflection) | Passed |
 
 ---
 
-## Trusted Computing Base (TCB)
+## 5. Trusted Computing Base (TCB)
 
 Running the exact verified TypeScript in Node 24 eliminates manual JS↔Dafny porting drift, **not** the entire translation gap. The TCB includes:
 - Semantic correspondence between Node 24 JS/IEEE-754 numbers (`|n| <= 2^53 - 1`) and LemmaScript's unbounded Dafny `int`/`seq<int>` translation (`lsc gen` / `lsc gen-check`).
 - Dafny, Z3, Quint, TLC, and the application-level static purity/axiom audit in `examples/allocator/proof-gate.ts`.
 - Node 24 Worker Thread isolation and the host control plane in `src/vessel.ts`.
 
----
-
-## Documentation
-
-- [`ESSENCE.md`](./ESSENCE.md) — 20-minute top-to-bottom audit map, exact line counts, and design rationale.
-- [`TUTORIAL.md`](./TUTORIAL.md) — Code walkthrough, three execution traces, and guide to writing custom proof-carrying admission gates.
-- [`RETROSPECTIVE.md`](./RETROSPECTIVE.md) — Lessons learned while co-evolving the runtime and formal specifications.
+See [`TUTORIAL.md`](./TUTORIAL.md) for a step-by-step code walkthrough and three concrete execution traces.

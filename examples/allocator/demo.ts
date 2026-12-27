@@ -14,7 +14,7 @@ import {
 import { createAllocatorPreBootGate, createAllocatorShadowGate } from "./proof-gate.ts";
 
 /**
- * Self-contained demonstration of Theseus Essence — genuinely self-reflective, no LLM required:
+ * Self-contained demonstration of Theseus — genuinely self-reflective, no LLM required:
  *   - Gen 0 (`greedy`) is verified by `preBootGate` BEFORE booting.
  *   - The host sends ordinary allocation workloads (`runAndReflect`) to Session 1.
  *   - Inside the Worker, the agent inspects its own durable `history` cell, detects starvation
@@ -138,7 +138,7 @@ interface ReflectResult {
 }
 
 async function main() {
-  console.log("=== Theseus Essence — Self-Reflective Proof-Carrying Allocator Demo ===\n");
+  console.log("=== Theseus — Self-Reflective Proof-Carrying Allocator Demo ===\n");
   const vessel = new Vessel(buildAllocatorBlueprint(GEN0_GREEDY), {
     preBootGate: createAllocatorPreBootGate(),
     shadowGate: createAllocatorShadowGate(),

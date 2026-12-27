@@ -247,10 +247,12 @@ export class Vessel {
     gen0.preBootPassed = true;
     const res = await this.spawnWorker(0, bp0, false);
     if (this.isShutDown) {
+      gen0.preBootPassed = false;
       await this.terminateWorker(0);
       throw new KeelError("Vessel shut down during Gen 0 boot");
     }
     if (!res.ok) {
+      gen0.preBootPassed = false;
       await this.terminateWorker(0);
       throw new KeelError(`Gen 0 boot failed: ${res.error}`);
     }
@@ -443,7 +445,7 @@ export class Vessel {
     target: { moduleId: string; exportName: string },
     payload: unknown,
     timeoutMs?: number,
-  ): { step: Step; abort: () => void; promise: Promise<CallOutcome<T>> } {
+  ): { step: Step; invokeId: number; abort: () => void; promise: Promise<CallOutcome<T>> } {
     const activeGen = this.gens.get(this.activeGenId)!;
     if (this.isShutDown || !canStartStep(activeGen, this.steps, sessionId)) {
       throw new KeelError(`Cannot start step for session ${sessionId} on gen ${this.activeGenId}`);
@@ -474,6 +476,7 @@ export class Vessel {
 
     return {
       step,
+      invokeId: handle.invokeId,
       abort: () => {
         step.aborting = true;
         this.fenceStep(step.stepId);

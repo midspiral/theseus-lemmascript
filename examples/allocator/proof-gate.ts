@@ -166,10 +166,18 @@ export function verifyAllocatorProof(
 
 /**
  * Host `preBootGate` for `proto:allocator`:
- * Verifies the inline TypeScript module (`lang: "ts"`) and `meta.proofDfy` BEFORE any Worker boots.
+ * Verifies the inline TypeScript module (`lang: "ts"`), `exportName === "allocate"`, and
+ * `meta.proofDfy` BEFORE any Worker boots.
+ *
+ * By default (`pinNonAllocatorModules: true`), also pins every non-allocator module and
+ * protocol to Gen 0 so a self-modifying agent can freely evolve `proto:allocator` under
+ * `obligation.dfy` without being able to rewrite its host shell to bypass the protocol.
  */
-export function createAllocatorPreBootGate(): NonNullable<VesselOptions["preBootGate"]> {
-  return async (_vessel: Vessel, bp: Blueprint): Promise<GateResult> => {
+export function createAllocatorPreBootGate(
+  options: { pinNonAllocatorModules?: boolean } = {},
+): NonNullable<VesselOptions["preBootGate"]> {
+  const pinNonAllocator = options.pinNonAllocatorModules ?? true;
+  return async (vessel: Vessel, bp: Blueprint, meta): Promise<GateResult> => {
     const contribs = bp.contributions.filter(c => c.protocolId === "proto:allocator");
     if (contribs.length !== 1) {
       return { ok: false, error: `Expected exactly 1 proto:allocator contributor, got ${contribs.length}` };
@@ -180,12 +188,33 @@ export function createAllocatorPreBootGate(): NonNullable<VesselOptions["preBoot
         error: `Allocator contribution must bind verified exportName "allocate", got "${contribs[0].exportName}"`,
       };
     }
-    const mod = bp.modules.find(m => m.id === contribs[0].moduleId);
+    const allocModId = contribs[0].moduleId;
+    const mod = bp.modules.find(m => m.id === allocModId);
     if (!mod || mod.lang !== "ts" || typeof mod.source !== "string") {
-      return { ok: false, error: `Allocator module "${contribs[0].moduleId}" must provide inline lang: "ts" source` };
+      return { ok: false, error: `Allocator module "${allocModId}" must provide inline lang: "ts" source` };
     }
     if (mod.caps.length > 0) {
       return { ok: false, error: `Allocator module must be pure (caps: []), got ${JSON.stringify(mod.caps)}` };
+    }
+    if (!meta.isBootstrap && pinNonAllocator) {
+      const bp0 = vessel.getBlueprint(0);
+      if (bp0) {
+        const g0AllocIds = new Set(
+          bp0.contributions.filter(c => c.protocolId === "proto:allocator").map(c => c.moduleId),
+        );
+        const expectedShell = bp0.modules
+          .filter(m => !g0AllocIds.has(m.id))
+          .map(m => ({ id: m.id, caps: m.caps, source: m.source, filePath: m.filePath, lang: m.lang }));
+        const actualShell = bp.modules
+          .filter(m => m.id !== allocModId)
+          .map(m => ({ id: m.id, caps: m.caps, source: m.source, filePath: m.filePath, lang: m.lang }));
+        if (JSON.stringify(actualShell) !== JSON.stringify(expectedShell)) {
+          return {
+            ok: false,
+            error: "Non-allocator modules are pinned to Gen 0; only the proto:allocator module may change",
+          };
+        }
+      }
     }
     const proofDfy = mod.meta?.proofDfy;
     if (typeof proofDfy !== "string" || proofDfy.trim().length === 0) {

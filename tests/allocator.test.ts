@@ -65,6 +65,18 @@ test("Proof-Carrying Allocator 2x2 Matrix, export-binding security, and self-ref
   assert.equal(exportSpoof.ok && exportSpoof.value.stage, "rejected_preboot");
   if (exportSpoof.ok) assert.match(exportSpoof.value.reason ?? "", /exportName "allocate"/);
 
+  // Shell-tampering attack: candidate leaves valid `proto:allocator` intact, but tries to rewrite `agent`
+  // to bypass `proto:allocator` -> blocked by pinned non-allocator modules in `preBootGate`!
+  const tamperedBp = vessel.getBlueprint(0)!;
+  const agentMod = tamperedBp.modules.find(m => m.id === "agent")!;
+  agentMod.source = `export async function runAndReflect() { return { alloc: [999, 999, 999] }; }`;
+  const shellTamper = await vessel.evolve({
+    proposerCaps: new Set(["cap:state-read", "cap:state-write", "cap:evolve"]),
+    blueprint: tamperedBp,
+  });
+  assert.equal(shellTamper.stage, "rejected_preboot");
+  assert.match(shellTamper.reason ?? "", /Non-allocator modules are pinned/);
+
   // Self-reflective turn: seed candidate repertoire and send ONLY an ordinary allocation workload.
   // The Worker itself detects starvation on Gen 0 ([10, 2, 0]) and autonomously walks through
   // the 2x2 controls until verbatim LLM-authored `equal-share-v3` passes BOTH gates and commits!

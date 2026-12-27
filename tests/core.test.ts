@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { BroadcastChannel } from "node:worker_threads";
 
 import { retractOwnerContribs, retractOwnerProtocols } from "../src/kernel.ts";
 import { EVOLVE_CAP, ROOT_CAP, type Blueprint } from "../src/types.ts";
@@ -40,7 +41,7 @@ function minimalBlueprint(extraSource = ""): Blueprint {
 }
 
 test("1. preBootGate blocks Gen 0 BEFORE Worker boot (top-level code never executes)", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "essence-g0-"));
+  const dir = mkdtempSync(join(tmpdir(), "theseus-g0-"));
   const marker = join(dir, "ran.txt");
   try {
     const bp = minimalBlueprint();
@@ -68,7 +69,7 @@ test("1. preBootGate blocks Gen 0 BEFORE Worker boot (top-level code never execu
 });
 
 test("2. preBootGate blocks candidate BEFORE Worker boot (even via Worker evolve)", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "essence-cand-"));
+  const dir = mkdtempSync(join(tmpdir(), "theseus-cand-"));
   const marker = join(dir, "cand.txt");
   try {
     let shadowCalled = false;
@@ -310,7 +311,7 @@ test("6. RCU step pinning, multi-hop unbrickable rollback, stale-proposal reject
 });
 
 test("7. Failed bootstrap leaves Gen 0 uncommitted; non-cloneable step payload does not wedge session; stale origin rejected", async () => {
-  // 7a. Failed bootstrap (syntax error in Gen 0 Worker) must leave Gen 0 uncommitted & unusable
+  // 7a. Failed bootstrap (syntax error in Gen 0 Worker) must leave Gen 0 clean, uncommitted & unusable
   const badBoot = new Vessel({
     modules: [{ id: "broken", caps: [], source: "export function ( { syntax error" }],
     protocols: [],
@@ -318,6 +319,7 @@ test("7. Failed bootstrap leaves Gen 0 uncommitted; non-cloneable step payload d
   });
   await assert.rejects(() => badBoot.boot(), KeelError);
   assert.equal(badBoot.getGen(0)?.committed, false);
+  assert.equal(badBoot.getGen(0)?.preBootPassed, false);
   assert.equal(badBoot.isWorkerAlive(0), false);
   assert.throws(() => badBoot.runStep(1, { moduleId: "broken", exportName: "f" }, {}), KeelError);
   const evUnbooted = await badBoot.evolve({
@@ -328,15 +330,35 @@ test("7. Failed bootstrap leaves Gen 0 uncommitted; non-cloneable step payload d
   await badBoot.shutdown();
 
   // 7b. Non-cloneable payload in runStep settles cleanly without wedging session or pinning gen
-  const vessel = new Vessel(minimalBlueprint());
+  const chName = `core-stale-${Date.now()}`;
+  const ch = new BroadcastChannel(chName);
+  let readyResolve!: () => void;
+  const ready = new Promise<void>(r => { readyResolve = r; });
+  ch.onmessage = (ev) => {
+    if ((ev.data as { ready?: boolean })?.ready) readyResolve();
+  };
+
+  const vessel = new Vessel(
+    minimalBlueprint(`
+      import { BroadcastChannel } from "node:worker_threads";
+      export async function holdThenPropose(payload, cap) {
+        const c = new BroadcastChannel(${JSON.stringify(chName)});
+        await new Promise((resolve) => {
+          c.onmessage = (ev) => { if (ev.data?.go) { c.close(); resolve(); } };
+          c.postMessage({ ready: true });
+        });
+        return await cap.call("evolve", { blueprint: payload.blueprint });
+      }
+    `),
+  );
   await vessel.boot();
+
   const badPayload = await vessel.runStep(
     1,
     { moduleId: "host-mod", exportName: "ping" },
     { fn: () => "not cloneable" },
   ).promise;
   assert.equal(badPayload.ok, false);
-  // Session 1 must immediately accept another step (not wedged!)
   const nextOk = await vessel.runStep<{ count: number }>(
     1,
     { moduleId: "host-mod", exportName: "ping" },
@@ -344,12 +366,14 @@ test("7. Failed bootstrap leaves Gen 0 uncommitted; non-cloneable step payload d
   ).promise;
   assert.equal(nextOk.ok && nextOk.value.count, 1);
 
-  // 7c. Stale origin invocation: step pinned on Gen 0 tries to propose via `evolve` AFTER Gen 1 commits
-  const heldOnGen0 = vessel.runStep<{ servedByGen: number }>(
+  // 7c. Real held Gen-0 Worker step calls `cap.call("evolve", ...)` AFTER Gen 1 commits -> rejected_stale
+  const heldOnGen0 = vessel.runStep<{ ok: boolean; stage: string }>(
     2,
-    { moduleId: "host-mod", exportName: "slow" },
-    { ms: 180 },
+    { moduleId: "host-mod", exportName: "holdThenPropose" },
+    { blueprint: vessel.getBlueprint(0)! },
   );
+  await ready;
+
   const e1 = await vessel.evolve({
     proposerCaps: new Set(["cap:state-read", "cap:state-write", EVOLVE_CAP]),
     blueprint: vessel.getBlueprint(0)!,
@@ -357,17 +381,59 @@ test("7. Failed bootstrap leaves Gen 0 uncommitted; non-cloneable step payload d
   assert.equal(e1.stage, "committed");
   assert.equal(vessel.getActiveGenId(), 1);
 
-  // Even when claiming baseGenId = 1 (or omitting baseGenId), a Gen-0 origin invocation is rejected as stale
-  const staleOrigin = await vessel.evolve({
+  // Direct host call with live Gen-0 invokeId claiming baseGenId = 1 must be rejected as rejected_stale
+  const staleHostCall = await vessel.evolve({
     proposerCaps: new Set(["cap:state-read", "cap:state-write", EVOLVE_CAP]),
     blueprint: vessel.getBlueprint(1)!,
     baseGenId: 1,
-    originInvokeId: heldOnGen0.step.stepId, // invokeId of held Gen-0 root call
+    originInvokeId: heldOnGen0.invokeId,
   });
-  assert.equal(staleOrigin.ok, false);
-  assert.ok(staleOrigin.stage === "rejected_stale" || staleOrigin.stage === "aborted");
+  assert.equal(staleHostCall.stage, "rejected_stale");
 
-  await heldOnGen0.promise;
+  // Release the held Gen-0 Worker step so it invokes `cap.call("evolve", ...)` directly -> rejected_stale
+  ch.postMessage({ go: true });
+  const workerRes = await heldOnGen0.promise;
+  assert.equal(workerRes.ok, true);
+  if (workerRes.ok) {
+    assert.equal(workerRes.value.ok, false);
+    assert.equal(workerRes.value.stage, "rejected_stale");
+  }
+  assert.equal(vessel.getActiveGenId(), 1);
+  ch.close();
+  await vessel.shutdown();
+});
+
+test("8. Aborted in-flight Worker step calling evolve cannot commit even when shadowGate resolves ok", async () => {
+  let shadowEntered!: () => void;
+  const entered = new Promise<void>(r => { shadowEntered = r; });
+  let releaseShadow!: (r: { ok: boolean }) => void;
+  const shadowGatePromise = new Promise<{ ok: boolean }>(r => { releaseShadow = r; });
+
+  const vessel = new Vessel(minimalBlueprint(), {
+    shadowGate: async () => {
+      shadowEntered();
+      return await shadowGatePromise;
+    },
+  });
+  await vessel.boot();
+
+  const nextBp = vessel.getBlueprint(0)!;
+  nextBp.modules.push({ id: "extra", caps: [], source: "export function f() { return 1; }" });
+  const step = vessel.runStep(
+    1,
+    { moduleId: "host-mod", exportName: "propose" },
+    { blueprint: nextBp },
+  );
+
+  await entered;
+  // Abort originating Worker step mid-shadow, then let shadowGate resolve ok: true!
+  step.abort();
+  releaseShadow({ ok: true });
+  const outcome = await step.promise;
+  assert.equal(outcome.ok, false);
+  assert.equal(vessel.getActiveGenId(), 0, "Aborted origin step must NEVER commit candidate generation");
+  assert.equal(vessel.getSwapPhase().tag, "idle");
+  assert.equal(vessel.isWorkerAlive(1), false);
   await vessel.shutdown();
 });
 

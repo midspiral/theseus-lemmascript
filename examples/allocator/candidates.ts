@@ -303,10 +303,9 @@ export const BROKEN_HELPER_LEMMA: AllocatorCandidate = {
 
 /**
  * 2x2 cell (Pass Formal / Pass Empirical):
- * Verbatim winning submission (`equal-share-v3` — BOTH TypeScript source AND Dafny proof
- * preserved verbatim from `pcc-allocator:examples/proof-carrying-allocator/runs/trial-2026-12-26T22-15-48-382Z.md`)
- * synthesized live by `gpt-6-luna` after evolving its Dafny proof across 3 attempts while
- * keeping the TypeScript implementation byte-for-byte identical.
+ * Verbatim winning submission (`equal-share-v3` — both TypeScript source and Dafny proof)
+ * synthesized live by an LLM (`gpt-6-luna`) after evolving its Dafny proof across 3 attempts
+ * while keeping the TypeScript implementation byte-for-byte identical.
  *
  * Pedagogical nuance (noted by reviewer): achieves the mathematically maximal minimum allocation,
  * yet leaves surplus budget unallocated on asymmetric inputs like `[1, 1, 10], 12 -> [1, 1, 4]`

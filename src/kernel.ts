@@ -1,7 +1,7 @@
 //@ backend dafny
 
 /**
- * Theseus Essence Kernel — the complete formally verified core (~270 lines).
+ * Theseus Kernel — the formally verified core.
  *
  * Five laws of reasonable reflection, all verified unbounded in Dafny via LemmaScript
  * and checked at the transition-system level in Quint (`specs/kernel.qnt`):

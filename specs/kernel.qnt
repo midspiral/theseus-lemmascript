@@ -1,4 +1,4 @@
-// Theseus Essence — Contract-Linked Transition-System Model (Quint / TLC)
+// Theseus — Contract-Linked Transition-System Model (Quint / TLC)
 //
 // Imports the EXACT LemmaScript-verified guards lowered from `src/kernel.ts` into
 // `src/kernel.contracts.qnt` by `lemmascript-quint`.
@@ -117,12 +117,14 @@ module kernel_base {
     | _ => all { false, unchangedAll }
   }
 
-  // Enter shadow Worker execution ONLY when verified `canBeginShadow` (requiring preBootPassed) holds.
+  // Enter shadow Worker execution ONLY when verified `canBeginShadow` (requiring preBootPassed) holds
+  // and the originating invocation (if any) is still live/authorized.
   action beginShadow = match swap {
     | Staged(r) => {
         val c = gens.get(r.candidateId)
         all {
           nextInvId <= MAX_INVS,
+          r.originInvokeId < 0 or isAuthorizedLive(invs, steps, r.originInvokeId),
           canBeginShadow(swap, c),
           swap' = Shadow(r),
           invs' = invs.append({

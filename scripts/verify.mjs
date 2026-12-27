@@ -159,7 +159,7 @@ const stages = {
   },
 
   core() {
-    run("node", ["--test", "tests/essence.test.ts"]);
+    run("node", ["--test", "tests/core.test.ts"]);
   },
 
   allocator() {
