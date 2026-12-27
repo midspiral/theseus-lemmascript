@@ -347,6 +347,12 @@ lemma Lemma_SB(r: seq<int>, s: int)
   }
 }
 
+lemma Lemma_HybridMulNonNeg(x: int, n: int)
+  requires x >= 0 && n >= 0
+  ensures x * n >= 0
+  decreases n
+{ if n > 0 { Lemma_HybridMulNonNeg(x, n - 1); } }
+
 lemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)
   requires RootObligation.ValidRequests(requests) && budget >= 0
   ensures NextSpec.Pointwise(requests, budget, allocate(AllocationInput(requests, budget)))
@@ -359,6 +365,12 @@ lemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)
     var n := |requests|;
     var s := JSFloorDiv(budget, n);
     assert s == budget / n && s * n + (budget % n) == budget && 0 <= budget % n < n;
+    if s < 0 {
+      Lemma_HybridMulNonNeg(-1 - s, n);
+      assert (-1 - s) * n == -(s + 1) * n;
+      assert (s + 1) * n <= 0;
+      assert false;
+    }
     assert s >= 0 && n * s <= budget;
     Lemma_SB(requests, s);
   }
@@ -453,19 +465,38 @@ lemma Lemma_ShareMonotonic(requests: seq<int>, share1: int, share2: int)
   decreases |requests|
 { if |requests| > 0 { Lemma_ShareMonotonic(requests[1..], share1, share2); } }
 
+lemma Lemma_MulNonNeg(x: int, n: int)
+  requires x >= 0 && n >= 0
+  ensures x * n >= 0
+  decreases n
+{ if n > 0 { Lemma_MulNonNeg(x, n - 1); } }
+
+lemma Lemma_FloorDivBounds(a: int, n: int)
+  requires a >= 0 && n > 0
+  ensures 0 <= JSFloorDiv(a, n) && JSFloorDiv(a, n) * n <= a && a < (JSFloorDiv(a, n) + 1) * n
+{
+  var q := a / n;
+  assert JSFloorDiv(a, n) == q;
+  assert q * n + (a % n) == a && 0 <= a % n < n;
+  if q < 0 {
+    Lemma_MulNonNeg(-1 - q, n);
+    assert (-1 - q) * n == -(q + 1) * n;
+    assert (q + 1) * n <= 0;
+    assert false;
+  }
+}
+
 lemma Lemma_FloorDivMonotonic(a: int, b: int, n: int)
   requires 0 <= a <= b && n > 0
-  ensures JSFloorDiv(a, n) <= JSFloorDiv(b, n)
+  ensures 0 <= JSFloorDiv(a, n) <= JSFloorDiv(b, n)
 {
-  var qa := a / n;
-  var qb := b / n;
-  assert JSFloorDiv(a, n) == qa && JSFloorDiv(b, n) == qb;
-  assert qa * n + (a % n) == a && 0 <= a % n < n;
-  assert qb * n + (b % n) == b && 0 <= b % n < n;
-  assert qa * n <= a && b < (qb + 1) * n;
+  Lemma_FloorDivBounds(a, n);
+  Lemma_FloorDivBounds(b, n);
+  var qa := JSFloorDiv(a, n);
+  var qb := JSFloorDiv(b, n);
   if qa > qb {
-    assert qb + 1 <= qa;
-    assert (qb + 1) * n <= qa * n;
+    Lemma_MulNonNeg(qa - qb - 1, n);
+    assert (qa - qb - 1) * n == qa * n - (qb + 1) * n;
     assert false;
   }
 }
@@ -479,8 +510,7 @@ lemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)
   } else {
     var n := |requests|;
     var share := JSFloorDiv(budget, n);
-    assert share == budget / n && share * n + (budget % n) == budget && 0 <= budget % n < n;
-    assert share >= 0 && share * n <= budget;
+    Lemma_FloorDivBounds(budget, n);
     Lemma_ShareBounded(requests, share);
     Lemma_ShareSum(requests, share);
   }

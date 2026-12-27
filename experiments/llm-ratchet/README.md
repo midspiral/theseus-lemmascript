@@ -1,8 +1,8 @@
 # Live LLM-Guided Specification Discovery (`P0 -> P1_LLM -> P2_LLM`)
 
-Optional experimental harness and recorded live trials built on **untouched `src/`** and the untouched [`examples/allocator/`](../../examples/allocator/) metalevel (`root.dfy`, `harness.dfy`, `proof-gate.ts`).
+> *For requests `[1, 1, 10]`, reducing the budget by one unit cost the last requester seven. Both outputs satisfied the rule the model had just written.*
 
-Neither `src/`, `npm run verify`, nor `npm run demo` depends on this folder or on any LLM API key.
+An experimental case study in reasonable reflection built on **untouched `src/`** and the untouched [`examples/allocator/`](../../examples/allocator/) metalevel (`root.dfy`, `harness.dfy`, `proof-gate.ts`). Neither `src/`, `npm run verify`, nor `npm run demo` depends on this folder or on any LLM API key.
 
 ## Question
 
@@ -28,6 +28,22 @@ Across the two failed `medium` Stage-2 runs (17 proposals total), independent an
 
 - **Emergent anti-cliff guarantee:** Combining immutable Root Resource Monotonicity (`P0`) with the discovered Work Conservation obligation (`P2_LLM`) mathematically implies that every additional unit of budget increases *exactly one* requester's allocation by *exactly one* unit until all demand is satisfied — making budget cliffs like `budget 12 -> 11` dropping total allocation from `12` to `5` universally impossible for all future admitted generations under `P2_LLM`.
 - **Controlled-variable caveat:** The winning Stage-2 run changed more than reasoning effort (`medium` → `high`) — it also switched the triggering example from `[1,5,10], 15` to `[1,1,10], 11` (explicitly noting the `12 -> 11` cliff in the prompt) and increased `PCC_MAX_TURNS` from `12` to `15`. Success therefore cannot be attributed to reasoning effort alone.
+
+## Offline Verification (No API Key Required)
+
+Every recorded trial in [`runs/`](./runs/) contains the complete verbatim `specDfy`, `sourceTs`, and `proofDfy` for every attempt. You can independently replay the Stage-1 (`Gen 3`) and Stage-2 (`Gen 12`) winners through the real `preBootGate` (`lsc` + Dafny `--verify-included-files`) offline:
+
+```bash
+node -e '
+import { readFileSync } from "node:fs";
+import { verifyAllocatorCandidate, ROOT_SPEC_DFY } from "./examples/allocator/proof-gate.ts";
+const s1 = JSON.parse(readFileSync("./experiments/llm-ratchet/runs/ratchet-trial-2026-12-27T03-39-59-389Z.json", "utf8")).winningAttempt;
+const s2 = JSON.parse(readFileSync("./experiments/llm-ratchet/runs/ratchet-stage2-2026-12-27T04-10-32-753Z.json", "utf8")).winningAttempt;
+console.log("Stage 1 (P0 -> P1_LLM):", verifyAllocatorCandidate({ prevSpecDfy: ROOT_SPEC_DFY, nextSpecDfy: s1.specDfy, sourceTs: s1.sourceTs, proofDfy: s1.proofDfy }).ok);
+console.log("Stage 2 (P1_LLM -> P2_LLM):", verifyAllocatorCandidate({ prevSpecDfy: s1.specDfy, nextSpecDfy: s2.specDfy, sourceTs: s2.sourceTs, proofDfy: s2.proofDfy }).ok);
+console.log("Downgrade (P2_LLM -> P1_LLM):", verifyAllocatorCandidate({ prevSpecDfy: s2.specDfy, nextSpecDfy: s1.specDfy, sourceTs: s1.sourceTs, proofDfy: s1.proofDfy }).ok);
+'
+```
 
 ## Re-running Live (Requires `OPENAI_API_KEY` + `OPENAI_MODEL`)
 

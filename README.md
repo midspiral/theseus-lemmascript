@@ -28,12 +28,13 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 | | `specs/bug_*.qnt` (3 files) | 116 | Negative controls proving `OriginAuthorizedCommitInv`, `TwoGateAdmissionInv`, and `RcuPinningInv` catch real bugs in both Quint simulation and TLC. |
 | **Motivating Example** | [`examples/allocator/root.dfy`](./examples/allocator/root.dfy) + [`harness.dfy`](./examples/allocator/harness.dfy) | 104 | Immutable host root obligations (`P0`: Boundedness, Budget Conservation, 2-Safety Monotonicity) + direct ratchet harness checking `NextSpec ==> PrevSpec`, `NextSpec ==> RootObligation`, and constructive realizability. |
 | | [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts) | 339 | Application `preBootGate` (export binding, Gen 0 shell pinning, spec isolation/brace-balance audit, `lsc gen`/`gen-check`, `dafny verify --verify-included-files`) + `shadowGate` (empirical fairness). |
-| | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 744 | Specs (`P0 -> P1 -> P2` + adversarial specs), Gen 0 greedy, 2×2 controls (`zeros`, non-monotonic hybrid `< 6`, smuggler, broken helper), LLM-authored `equal-share-v3`, and discrete `water-fill` (byte-identical across `P1` & `P2`). |
+| | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 774 | Specs (`P0 -> P1 -> P2` + adversarial specs), Gen 0 greedy, 2×2 controls (`zeros`, non-monotonic hybrid `< 6`, smuggler, broken helper), LLM-authored `equal-share-v3`, and discrete `water-fill` (byte-identical across `P1` & `P2`). |
 | | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 256 | Deterministic demo (no LLM): implementation reflection under `P0`, waste-triggered spec ratchet `P0 -> P1`, pure spec tightening `P1 -> P2` (zero code change), anti-downgrade, and host rollback. |
 | **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 468 | 9 core runtime, concurrency & security tests. |
 | | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 991 steps, origin-bound swaps & live `cell.set` probes). |
-| | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 219 | End-to-end 2×2 matrix, export-binding & shell-pinning security, `P0 -> P1 -> P2` ratchet, anti-downgrade, and host rollback. |
+| | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 223 | End-to-end 2×2 matrix, export-binding & shell-pinning security, `P0 -> P1 -> P2` ratchet, anti-downgrade, and host rollback. |
 | | [`scripts/verify.mjs`](./scripts/verify.mjs) | 183 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`). |
+| **Live LLM Experiments** *(optional)* | [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md) | 762 + 4 trials | Optional OpenAI `/v1/responses` runner (`live-ratchet.ts`) + 4 verbatim recorded trials (`P0 -> P1_LLM -> P2_LLM`); outside the core audit and not required by `npm run verify` or `npm run demo`. |
 
 **Core runtime (`src/` excluding generated contracts):** 1,577 lines across 4 files.
 
@@ -101,19 +102,27 @@ The punchline happens between **`P1` and `P2`**, where **`water-fill` has byte-i
 | *Identical* `water-fill` back under `P1` | **Rejected** (`preBootGate`, 0 Workers booted) | Downgrade: `P1` does not imply active `P2` |
 | Host `rollback()` to `P1`, then resubmit `P1` | **Accepted** | Only the host operator can step back to an earlier spec (still anchored to Root `P0`) |
 
-*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. For live LLM trials where `gpt-6-luna` independently discovers `P1_LLM` and then ratchets its own specification to `P2_LLM` from supplied counterexamples, see [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md).)*
-
-### Recorded Live LLM Specification-Discovery Trials (Outside Core Audit)
-
-Kept cleanly separate from `src/` and `examples/allocator/` in [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md) (no API key required for `npm run verify` or `npm run demo`):
-- **Stage 1 (`P0 -> P1_LLM`, 2 attempts, committed):** Given `[1,1,10], 12 -> [1,1,4]`, `gpt-6-luna` discovered a genuinely distinct intermediate spec (`Sum(requests) <= budget ==> alloc == requests`), repaired its proof across 2 attempts with byte-identical spec & TypeScript, and permanently locked out `equal-share-v3` under untouched `preBootGate`.
-- **Stage 2 (`P1_LLM -> P2_LLM`, two `medium` runs + one `high` run):** Given scarce-budget waste (`[1,5,10], 15 -> [1,5,5]` or `[1,1,10], 11 -> [1,1,3]`):
-  - At `reasoning=medium`, **16/17** proposals discovered exact Work Conservation and **15/17** passed all empirical probes, yet **9** of those 15 carried subtle universal or 2-safety monotonicity bugs (including 1,740 adjacent-budget monotonicity violations) — all blocked by `preBootGate` before any Worker booted.
-  - In the winning Stage-2 run (`reasoning=high`, `[1,1,10], 11`, `max_turns=15` — note multiple changed variables), the model discovered exact Work Conservation (`P2_LLM`), invented cursor-advancing round-robin `alloc-cyclic-saturate` + a forward-induction monotonicity proof (`48 verified, 0 errors, 0 assumes`), committed live as Gen 12 (**7/7** held-out spec generalization, **4/4** lockouts including its own Stage-1 code), and supported host `rollback()` back to `P1_LLM`.
+*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. See Section 4 below for live LLM trials where the model discovers and formalizes the missing specifications itself.)*
 
 ---
 
-## 4. Verification Summary & Quick Start
+## 4. Live LLM Specification-Discovery Experiments
+
+> *For requests `[1, 1, 10]`, reducing the budget by one unit cost the last requester seven. Both outputs satisfied the rule the model had just written.*
+
+Kept cleanly separate from `src/` and `examples/allocator/` in [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md) (optional; no API key required for `npm run verify` or `npm run demo`), we ran **LLM-guided specification discovery from supplied counterexamples** with `gpt-6-luna` against the exact untouched `preBootGate` (`root.dfy` + `harness.dfy`) and `shadowGate`:
+
+| Trial | Stage & Supplied Defect | Reasoning | Outcome | Key Result |
+|---|---|---|---|---|
+| [Stage 1](./experiments/llm-ratchet/runs/ratchet-trial-2026-12-27T03-39-59-389Z.md) | `P0 -> P1_LLM` (`[1,1,10], 12 -> [1,1,4]`) | `medium` | **Committed Gen 3** (2 attempts) | Discovered an unexpected **intermediate** spec `P1_LLM` (`Sum(requests) <= budget ==> alloc == requests`), repaired its proof on Attempt 2 with byte-identical spec & TS, and permanently locked out `equal-share-v3` under untouched `preBootGate`. |
+| [Stage 2 (Run 1)](./experiments/llm-ratchet/runs/ratchet-stage2-2026-12-27T03-49-22-838Z.md) & [Run 2](./experiments/llm-ratchet/runs/ratchet-stage2-2026-12-27T03-54-41-941Z.md) | `P1_LLM -> P2_LLM` (`[1,5,10], 15 -> [1,5,5]`) | `medium` | Not admitted (17 attempts total) | **16/17** proposals discovered exact Work Conservation and **15/17** passed every empirical fairness probe, yet **9** of those 15 carried subtle universal or 2-safety monotonicity bugs (including 1,740 adjacent-budget monotonicity violations) — all blocked by `preBootGate` before any Worker booted. |
+| [Stage 2 (Run 3)](./experiments/llm-ratchet/runs/ratchet-stage2-2026-12-27T04-10-32-753Z.md) | `P1_LLM -> P2_LLM` (`[1,1,10], 11 -> [1,1,3]`) | `high` *(15 turns)* | **Committed Gen 12** (10 attempts) | Discovered exact Work Conservation (`P2_LLM`), independently invented cursor-advancing round-robin `alloc-cyclic-saturate` + forward-induction monotonicity proof (`48 verified, 0 errors, 0 assumes` in 2.6s), passed **7/7** held-out spec generalization checks and **4/4** anti-downgrade lockouts (including its own Stage-1 code), and supported host `rollback()` back to `P1_LLM`. |
+
+Combining immutable Root Resource Monotonicity (`P0`) with the discovered Work Conservation obligation (`P2_LLM`) mathematically implies that every extra unit of budget benefits *exactly one* requester by *exactly one* unit until all demand is met — universally preventing budget cliffs like `12 -> 11` for all future admitted generations. *(Methodological note: Stage 2 Run 3 changed the triggering example, prompt wording, and turn limit alongside reasoning effort, so success cannot be attributed to reasoning effort alone; see [`experiments/llm-ratchet/README.md`](./experiments/llm-ratchet/README.md) for full details and reproduction commands.)*
+
+---
+
+## 5. Verification Summary & Quick Start
 
 Requires Node.js 24+, Dafny 4.11+, Quint 0.32+, and sibling checkouts of `../LemmaScript` and `../lemmascript-quint` (or `LEMMASCRIPT_ROOT` / `LEMMASCRIPT_QUINT_ROOT`).
 
@@ -135,7 +144,7 @@ npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (
 
 ---
 
-## 5. Trusted Computing Base (TCB)
+## 6. Trusted Computing Base (TCB)
 
 Running the exact verified TypeScript in Node 24 eliminates manual JS↔Dafny porting drift, **not** the translation gap. The TCB includes:
 - **LemmaScript's translation and modeling assumptions (`lsc gen` / `lsc gen-check`):** LemmaScript verifies a value-oriented mathematical model (e.g., unbounded `int` and immutable values) rather than full ECMAScript/IEEE-754 semantics — see [LemmaScript `MODEL.md`](https://github.com/midspiral/LemmaScript/blob/main/MODEL.md) for the exact discrepancies and ongoing limitations.

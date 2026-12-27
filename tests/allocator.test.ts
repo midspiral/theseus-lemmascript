@@ -107,7 +107,7 @@ test("Consolidated Allocator & Specification Ratchet (P0 -> P1 -> P2): 2x2 matri
       genId: number;
       alloc: number[];
       starved: boolean;
-      attempts: Array<{ candidateId: string; stage: string; genId?: number }>;
+      attempts: Array<{ candidateId: string; stage: string; genId?: number; reason?: string }>;
     }>(
       1, { moduleId: "agent", exportName: "runAndReflect" }, { requests: [10, 10, 10], budget: 12 },
     ).promise;
@@ -123,7 +123,11 @@ test("Consolidated Allocator & Specification Ratchet (P0 -> P1 -> P2): 2x2 matri
       assert.equal(vessel.getGen(byId[HYBRID_NON_MONOTONIC.id]!.genId!)?.preBootPassed, false);
       assert.equal(byId[AXIOM_SMUGGLER.id]?.stage, "rejected_preboot");
       assert.equal(byId[BROKEN_HELPER_LEMMA.id]?.stage, "rejected_preboot");
-      assert.equal(byId[EQUAL_SHARE_V3.id]?.stage, "committed");
+      assert.equal(
+        byId[EQUAL_SHARE_V3.id]?.stage,
+        "committed",
+        `EQUAL_SHARE_V3 failed: ${byId[EQUAL_SHARE_V3.id]?.reason ?? "no reason"}`,
+      );
     }
     const genEq = vessel.getActiveGenId();
     assert.equal(getActiveSpecMeta(vessel).specName, "P0:root");

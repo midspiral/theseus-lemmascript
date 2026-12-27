@@ -28,6 +28,10 @@ tests/
   core.test.ts         9 core runtime, concurrency & security tests
   kernel_mbt.test.ts   Live Quint MBT conformance (40 traces, 991 steps on real Workers)
   allocator.test.ts    End-to-end 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
+experiments/llm-ratchet/  (optional — not required by `npm run verify` or `npm run demo`)
+  README.md            Summary of 4 recorded live LLM specification-discovery trials (P0 -> P1_LLM -> P2_LLM)
+  live-ratchet.ts      OpenAI /v1/responses live discovery runner against untouched examples/allocator/ gates
+  runs/                4 verbatim recorded trial transcripts (.md + .json)
 ```
 
 ---
@@ -92,3 +96,5 @@ npm run test:allocator  # Consolidated 2x2 matrix, security, P0->P1->P2 ratchet,
 npm run demo            # Consolidated allocator & specification-ratcheting demo (P0->P1->P2)
 npm run verify          # Run all CI checks (excluding TLC)
 ```
+
+For optional live LLM specification-discovery runs (requiring `OPENAI_API_KEY` and `OPENAI_MODEL`), see [`experiments/llm-ratchet/README.md`](./experiments/llm-ratchet/README.md).
