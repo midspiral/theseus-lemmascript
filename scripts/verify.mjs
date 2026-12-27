@@ -89,8 +89,9 @@ const stages = {
       "--backend=typescript",
       "--main=bug_aborted_commit",
       "--invariant=OriginAuthorizedCommitInv",
-      "--max-samples=500",
-      "--max-steps=30",
+      "--max-samples=2000",
+      "--max-steps=40",
+      "--seed=0x735e",
       "--verbosity=0",
     ]);
     runExpectViolation("skip-preboot-sim", "quint", [
@@ -99,8 +100,9 @@ const stages = {
       "--backend=typescript",
       "--main=bug_skip_preboot",
       "--invariant=TwoGateAdmissionInv",
-      "--max-samples=200",
-      "--max-steps=15",
+      "--max-samples=500",
+      "--max-steps=20",
+      "--seed=0x735e",
       "--verbosity=0",
     ]);
     runExpectViolation("no-rcu-sim", "quint", [
@@ -109,8 +111,9 @@ const stages = {
       "--backend=typescript",
       "--main=bug_no_rcu",
       "--invariant=RcuPinningInv",
-      "--max-samples=800",
-      "--max-steps=35",
+      "--max-samples=2000",
+      "--max-steps=40",
+      "--seed=0x735e",
       "--verbosity=0",
     ]);
   },

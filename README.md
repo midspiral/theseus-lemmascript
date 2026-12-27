@@ -33,7 +33,7 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 | **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 468 | 9 core runtime, concurrency & security tests. |
 | | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 991 steps, origin-bound swaps & live `cell.set` probes). |
 | | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 223 | End-to-end 2×2 matrix, export-binding & shell-pinning security, `P0 -> P1 -> P2` ratchet, anti-downgrade, and host rollback. |
-| | [`scripts/verify.mjs`](./scripts/verify.mjs) | 183 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`). |
+| | [`scripts/verify.mjs`](./scripts/verify.mjs) | 186 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`). |
 | **Live LLM Experiments** *(optional)* | [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md) | 762 + 4 trials | Optional OpenAI `/v1/responses` runner (`live-ratchet.ts`) + 4 verbatim recorded trials (`P0 -> P1_LLM -> P2_LLM`); outside the core audit and not required by `npm run verify` or `npm run demo`. |
 
 **Core runtime (`src/` excluding generated contracts):** 1,577 lines across 4 files.
