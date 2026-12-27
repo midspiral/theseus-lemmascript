@@ -53,11 +53,6 @@ jobs:
           ref: ${{ env.LEMMASCRIPT_QUINT_REF }}
           path: lemmascript-quint
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-
       - name: Setup .NET & Dafny (for proof-carrying allocator tests)
         uses: actions/setup-dotnet@v5
         with:
@@ -67,6 +62,18 @@ jobs:
         uses: dafny-lang/setup-dafny-action@v1
         with:
           dafny-version: '4.11.0'
+
+      # Setup Node.js AFTER setup-dafny-action so Node 24 stays at the front of PATH
+      # (setup-dafny-action prepends an older Node 16 path on ubuntu runners).
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Confirm toolchain versions
+        run: |
+          node -v
+          dafny --version
 
       - name: Build LemmaScript
         working-directory: LemmaScript
