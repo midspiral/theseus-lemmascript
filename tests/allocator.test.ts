@@ -77,8 +77,8 @@ test("Proof-Carrying Allocator 2x2 Matrix, export-binding security, and self-ref
   assert.equal(shellTamper.stage, "rejected_preboot");
   assert.match(shellTamper.reason ?? "", /Non-allocator modules are pinned/);
 
-  // Self-reflective turn: seed candidate repertoire and send ONLY an ordinary allocation workload.
-  // The Worker itself detects starvation on Gen 0 ([10, 2, 0]) and autonomously walks through
+  // Self-initiated evolution turn: seed a fixed candidate repertoire and send ONLY an ordinary workload.
+  // The Worker itself detects starvation on Gen 0 ([10, 2, 0]) and calls `cap.call("evolve", ...)` across
   // the 2x2 controls until verbatim LLM-authored `equal-share-v3` passes BOTH gates and commits!
   vessel.writeCell(1, "candidates", [
     ALL_ZEROS,

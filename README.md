@@ -29,7 +29,7 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 | **Motivating Example** | [`examples/allocator/obligation.dfy`](./examples/allocator/obligation.dfy) | 56 | Immutable host proof obligations for `proto:allocator` (Boundedness, Budget Conservation, 2-Safety Resource Monotonicity). |
 | | [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts) | 269 | Application `preBootGate` (export binding, Gen 0 shell pinning, `lsc gen`, `lsc gen-check`, zero-axiom audit, `dafny verify --verify-included-files`) + `shadowGate` (empirical fairness). |
 | | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 450 | Gen 0 greedy, 2×2 controls (all-zeros, non-monotonic hybrid `< 6`, axiom smuggler, broken unreferenced lemma), and verbatim LLM-authored `equal-share-v3`. |
-| | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 217 | Self-reflective demo: the Worker inspects its own durable `history` cell, detects starvation, and autonomously calls `cap.call("evolve", ...)` with inline `lang: "ts"` + `meta.proofDfy`. |
+| | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 219 | Deterministic demo (no LLM): the Worker logs outcomes to `history`, detects starvation, and initiates `cap.call("evolve", ...)` across a pre-seeded candidate repertoire (inline `lang: "ts"` + `meta.proofDfy`). |
 | **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 468 | 9 core runtime, concurrency & security tests. |
 | | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 991 steps, origin-bound swaps & live `cell.set` probes). |
 | | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 162 | End-to-end proof-carrying allocator 2×2 matrix, export-binding security, shell pinning, and self-reflective evolution. |
@@ -75,13 +75,13 @@ Runtime guarantees additionally tested in [`tests/core.test.ts`](./tests/core.te
 
 ## 3. Motivating Example: Self-Reflective Proof-Carrying Allocator
 
-In [`examples/allocator/`](./examples/allocator/demo.ts), the host sends ordinary allocation workloads (`runAndReflect`) to Session 1. Inside the Worker, `agent` inspects its own durable `history` cell, detects starvation (`[10, 10, 10], 12 -> [10, 2, 0]` under Gen 0 greedy), and autonomously proposes replacements via `cap.call("evolve", ...)` carrying inline `lang: "ts"` source and `meta.proofDfy`.
+In [`examples/allocator/`](./examples/allocator/demo.ts), the host seeds a fixed candidate repertoire in Session 1 state (four negative controls plus the verbatim LLM-authored `equal-share-v3` from a separate live synthesis run) and then sends only ordinary allocation workloads (`runAndReflect`). Inside the Worker, `agent` logs each outcome in its durable `history` cell, detects starvation on its own result (`[10, 10, 10], 12 -> [10, 2, 0]` under Gen 0 greedy), and initiates evolution itself via `cap.call("evolve", ...)` — proposing candidates from that repertoire with inline `lang: "ts"` source and `meta.proofDfy` until both host gates admit one. No LLM runs during this deterministic demo.
 
 `src/` knows **nothing** about proofs, Dafny, or allocators. The application attaches two host gates:
 1. **`preBootGate`** verifies `exportName === "allocate"`, pins non-allocator modules to Gen 0 (so `agent` cannot rewrite its own shell to bypass `proto:allocator`), and runs `lsc gen`, `lsc gen-check`, static purity/zero-axiom audit, and `dafny verify --verify-included-files` against immutable [`obligation.dfy`](./examples/allocator/obligation.dfy) (Boundedness, Budget Conservation, and the 2-safety hyperproperty **Resource Monotonicity**) *before* any Worker boots.
 2. **`shadowGate`** checks empirical fairness and budget utilization inside the isolated shadow Worker.
 
-| Candidate (self-proposed via `evolve`) | `preBootGate` (Formal Dafny) | `shadowGate` (Empirical Fairness) | Outcome |
+| Candidate (proposed via `cap.call("evolve")`) | `preBootGate` (Formal Dafny) | `shadowGate` (Empirical Fairness) | Outcome |
 |---|---|---|---|
 | **All-zeros** (`[0,0,0]`) | **PASS** (all 3 obligations) | **FAIL** (starves everyone) | `rejected_shadow` — Gen 0 stays active |
 | **Hybrid (`budget < 6`)** (`[5,0,0]` → `[2,2,2]`) | **FAIL** (`ProveMonotonic` refuted) | *(passes all 3 empirical probes!)* | `rejected_preboot` — **no Worker booted** |

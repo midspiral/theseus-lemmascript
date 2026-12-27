@@ -22,7 +22,7 @@ examples/allocator/
   obligation.dfy       Immutable host obligations (Boundedness, BudgetCap, Monotonicity)
   proof-gate.ts        Application preBootGate (LemmaScript + Dafny) & shadowGate (fairness)
   candidates.ts        Gen 0 greedy, 2x2 controls, and verbatim LLM equal-share-v3
-  demo.ts              Self-reflective Worker detecting starvation and calling cap.call("evolve")
+  demo.ts              Deterministic demo: Worker detects starvation and initiates cap.call("evolve") from a candidate repertoire
 tests/
   core.test.ts         9 core runtime, concurrency & security tests
   kernel_mbt.test.ts   Live Quint MBT conformance (40 traces, 991 steps on real Workers)
@@ -40,7 +40,7 @@ tests/
 2. Host calls `vessel.runStep(1, { moduleId: "agent", exportName: "runAndReflect" }, { requests: [10, 10, 10], budget: 12 })`.
    - `canStartStep` pins `Step #1` for Session `1` onto `genId = 0`.
    - Inside Worker 0, `agent.runAndReflect` invokes `proto:allocator` (`cap.call("protocol.invoke", ...)`), receiving `[10, 2, 0]`, and writes the result to durable Session 1 cell `history` (checked by `canApplyLiveEffect`).
-3. `agent.runAndReflect` inspects its own result, detects starvation (`requests[2] === 10` got `0`), reads its own blueprint via `cap.call("blueprint.get")`, and calls `cap.call("evolve", { blueprint: nextBp })` for each candidate:
+3. `agent.runAndReflect` checks its own result, detects starvation (`requests[2] === 10` got `0`), reads its current blueprint via `cap.call("blueprint.get")`, and initiates `cap.call("evolve", { blueprint: nextBp })` across a pre-seeded candidate repertoire in Session 1 state (no LLM runs in the deterministic demo):
    - `alloc-zeros`: passes `preBootGate` (`preBootPassed = true`), boots shadow Worker, fails `shadowGate` (`rejected_shadow`), shadow Worker terminated.
    - `alloc-hybrid-nonmono`: fails `preBootGate` (`ProveMonotonic` refuted by Dafny), **zero shadow Worker booted** (`rejected_preboot`).
    - `alloc-smuggler` / `alloc-broken-helper`: rejected at `preBootGate` before Worker boot.

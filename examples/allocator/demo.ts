@@ -14,13 +14,15 @@ import {
 import { createAllocatorPreBootGate, createAllocatorShadowGate } from "./proof-gate.ts";
 
 /**
- * Self-contained demonstration of Theseus — genuinely self-reflective, no LLM required:
+ * Deterministic, self-contained demonstration of Theseus — no LLM required:
  *   - Gen 0 (`greedy`) is verified by `preBootGate` BEFORE booting.
- *   - The host sends ordinary allocation workloads (`runAndReflect`) to Session 1.
- *   - Inside the Worker, the agent inspects its own durable `history` cell, detects starvation
- *     (`requests[i] > 0 && alloc[i] === 0` while budget >= positive requesters), and autonomously
- *     calls `cap.call("evolve", ...)` with inline `lang: "ts"` + `meta.proofDfy` until BOTH
- *     host gates (`preBootGate` formal Dafny + `shadowGate` empirical fairness) admit a replacement.
+ *   - The host seeds a fixed candidate repertoire in Session 1 durable state (4 negative controls
+ *     plus verbatim LLM-authored `equal-share-v3`), then sends only ordinary workloads (`runAndReflect`).
+ *   - Inside the Worker, `agent` logs each outcome to its durable `history` cell, detects starvation
+ *     (`requests[i] > 0 && alloc[i] === 0` while budget >= positive requesters), and initiates
+ *     `cap.call("evolve", ...)` itself — trying candidates from its repertoire (inline `lang: "ts"` +
+ *     `meta.proofDfy`) until BOTH host gates (`preBootGate` formal Dafny + `shadowGate` empirical
+ *     fairness) admit a replacement.
  *   - On the next workload turn, the agent runs on the newly committed generation with zero starvation
  *     and triggers no further evolution; rollback cleanly restores Gen 0 while preserving history.
  */
@@ -156,8 +158,8 @@ async function main() {
     WINNING_LLM_EQUAL_SHARE,
   ]);
 
-  // Turn 1: Ordinary workload triggers starvation on Gen 0 -> Worker detects starvation in its own
-  // history and autonomously proposes replacements through `cap.call("evolve", ...)`!
+  // Turn 1: Ordinary workload triggers starvation on Gen 0 -> Worker detects starvation and
+  // initiates `cap.call("evolve", ...)` across its pre-seeded candidate repertoire.
   const turn1 = await vessel.runStep<ReflectResult>(
     1,
     { moduleId: "agent", exportName: "runAndReflect" },
@@ -168,7 +170,7 @@ async function main() {
     `\nTurn 1 (pinned to Gen ${turn1.value.genId}): alloc=${JSON.stringify(turn1.value.alloc)} starvedDetected=${turn1.value.starvedDetected}`,
   );
   for (const att of turn1.value.evolutionAttempts) {
-    console.log(`  - Worker self-proposed ${att.candidateId}: stage=${att.stage} ok=${att.ok}${att.genId !== undefined ? ` gen=${att.genId}` : ""}`);
+    console.log(`  - Worker proposed ${att.candidateId}: stage=${att.stage} ok=${att.ok}${att.genId !== undefined ? ` gen=${att.genId}` : ""}`);
     if (att.reason) console.log(`    reason: ${att.reason}`);
   }
 
