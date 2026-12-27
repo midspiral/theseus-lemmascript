@@ -342,6 +342,7 @@ lemma Lemma_SB(r: seq<int>, s: int)
     var g := if r[0] <= s then r[0] else s;
     var t := shareRec(r[1..], s);
     Lemma_SB(r[1..], s);
+    assert g <= s && |r| * s == s + |r[1..]| * s;
     assert ([g] + t)[0] == g && ([g] + t)[1..] == t;
   }
 }
@@ -355,8 +356,10 @@ lemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)
   } else if budget < 6 {
     Lemma_GB(requests, budget);
   } else {
-    var s := JSFloorDiv(budget, |requests|);
-    assert s == budget / |requests| && s >= 0 && |requests| * s <= budget;
+    var n := |requests|;
+    var s := JSFloorDiv(budget, n);
+    assert s == budget / n && s * n + (budget % n) == budget && 0 <= budget % n < n;
+    assert s >= 0 && n * s <= budget;
     Lemma_SB(requests, s);
   }
 }
@@ -435,6 +438,7 @@ lemma Lemma_ShareSum(requests: seq<int>, share: int)
   if |requests| > 0 {
     var give := if requests[0] <= share then requests[0] else share;
     Lemma_ShareSum(requests[1..], share);
+    assert give <= share && share * |requests| == share + share * |requests[1..]|;
     assert ([give] + shareRec(requests[1..], share))[0] == give;
     assert ([give] + shareRec(requests[1..], share))[1..] == shareRec(requests[1..], share);
   }
@@ -456,7 +460,14 @@ lemma Lemma_FloorDivMonotonic(a: int, b: int, n: int)
   var qa := a / n;
   var qb := b / n;
   assert JSFloorDiv(a, n) == qa && JSFloorDiv(b, n) == qb;
-  if qa > qb { assert (qb + 1) * n <= qa * n; assert false; }
+  assert qa * n + (a % n) == a && 0 <= a % n < n;
+  assert qb * n + (b % n) == b && 0 <= b % n < n;
+  assert qa * n <= a && b < (qb + 1) * n;
+  if qa > qb {
+    assert qb + 1 <= qa;
+    assert (qb + 1) * n <= qa * n;
+    assert false;
+  }
 }
 
 lemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)
@@ -466,11 +477,12 @@ lemma ProveSatisfiesNext_Pointwise(requests: seq<int>, budget: int)
   if |requests| == 0 {
     assert allocate(AllocationInput(requests, budget)) == [];
   } else {
-    var share := JSFloorDiv(budget, |requests|);
-    assert share >= 0;
+    var n := |requests|;
+    var share := JSFloorDiv(budget, n);
+    assert share == budget / n && share * n + (budget % n) == budget && 0 <= budget % n < n;
+    assert share >= 0 && share * n <= budget;
     Lemma_ShareBounded(requests, share);
     Lemma_ShareSum(requests, share);
-    assert share * |requests| <= budget;
   }
 }
 
