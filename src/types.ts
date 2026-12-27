@@ -14,7 +14,7 @@ export interface ModuleBundle {
   filePath?: string;
   /** Inline source language: `"js"` (default) or `"ts"` (erasable TypeScript). */
   lang?: "js" | "ts";
-  /** Optional opaque metadata inspected by host `preBootGate` (e.g., proof artifacts; never sent to Workers). */
+  /** Optional opaque metadata inspected by `preBootGate` (omitted from Worker boot data; readable via `blueprint.get`). */
   meta?: Record<string, unknown>;
 }
 

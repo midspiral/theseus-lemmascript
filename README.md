@@ -20,7 +20,7 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 |---|---|---:|---|
 | **Verified Kernel** | [`src/kernel.ts`](./src/kernel.ts) | 465 | Single LemmaScript file defining all 5 verified laws (open protocols, monotone caps, two-gate origin-bound swaps, RCU pinning/rollback, live effect authorization). |
 | | [`src/kernel.contracts.qnt`](./src/kernel.contracts.qnt) | 299 | Auto-generated Quint contracts lowered from `src/kernel.ts` by `lemmascript-quint`. |
-| **Runtime** | [`src/types.ts`](./src/types.ts) | 94 | `Blueprint`, `ModuleBundle` (inline JS, inline erasable `lang: "ts"`, or `filePath`, plus host-only opaque `meta`), `CapProxy`, and `VesselOptions`. |
+| **Runtime** | [`src/types.ts`](./src/types.ts) | 94 | `Blueprint`, `ModuleBundle` (inline JS, inline erasable `lang: "ts"`, or `filePath`, plus opaque `meta` omitted from boot `workerData`), `CapProxy`, and `VesselOptions`. |
 | | [`src/worker.mjs`](./src/worker.mjs) | 153 | Node 24 Worker Thread entrypoint with `stripTypeScriptTypes` for inline erasable TypeScript, export verification at boot, and cancellation bridging. |
 | | [`src/vessel.ts`](./src/vessel.ts) | 865 | Protected host control plane, durable session state cells, Worker Thread isolation, TOCTOU-free staged snapshots, and shutdown-safe async gates. |
 | **Formal Proofs & Model** | [`proofs/src/kernel.dfy`](./proofs/src/kernel.dfy) | 571 | Unbounded Dafny proof of `src/kernel.ts` (**68 verified, 0 errors, 0 assumes**, enforced via `lsc gen-check`). |
