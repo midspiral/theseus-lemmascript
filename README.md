@@ -26,13 +26,13 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 | **Formal Proofs & Model** | [`proofs/src/kernel.dfy`](./proofs/src/kernel.dfy) | 571 | Unbounded Dafny proof of `src/kernel.ts` (**68 verified, 0 errors, 0 assumes**, enforced via `lsc gen-check`). |
 | | [`specs/kernel.qnt`](./specs/kernel.qnt) | 362 | Contract-linked transition-system model verifying **7 global safety invariants** (exhaustively checked in TLC). |
 | | `specs/bug_*.qnt` (3 files) | 116 | Negative controls proving `OriginAuthorizedCommitInv`, `TwoGateAdmissionInv`, and `RcuPinningInv` catch real bugs in both Quint simulation and TLC. |
-| **Motivating Example** | [`examples/allocator/obligation.dfy`](./examples/allocator/obligation.dfy) | 56 | Immutable host proof obligations for `proto:allocator` (Boundedness, Budget Conservation, 2-Safety Resource Monotonicity). |
-| | [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts) | 269 | Application `preBootGate` (export binding, Gen 0 shell pinning, `lsc gen`, `lsc gen-check`, zero-axiom audit, `dafny verify --verify-included-files`) + `shadowGate` (empirical fairness). |
-| | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 450 | Gen 0 greedy, 2×2 controls (all-zeros, non-monotonic hybrid `< 6`, axiom smuggler, broken unreferenced lemma), and verbatim LLM-authored `equal-share-v3`. |
-| | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 219 | Deterministic demo (no LLM): the Worker logs outcomes to `history`, detects starvation, and initiates `cap.call("evolve", ...)` across a pre-seeded candidate repertoire (inline `lang: "ts"` + `meta.proofDfy`). |
+| **Motivating Example** | [`examples/allocator/root.dfy`](./examples/allocator/root.dfy) + [`harness.dfy`](./examples/allocator/harness.dfy) | 104 | Immutable host root obligations (`P0`: Boundedness, Budget Conservation, 2-Safety Monotonicity) + direct ratchet harness checking `NextSpec ==> PrevSpec`, `NextSpec ==> RootObligation`, and constructive realizability. |
+| | [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts) | 339 | Application `preBootGate` (export binding, Gen 0 shell pinning, spec isolation/brace-balance audit, `lsc gen`/`gen-check`, `dafny verify --verify-included-files`) + `shadowGate` (empirical fairness). |
+| | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 732 | Specs (`P0 -> P1 -> P2` + adversarial specs), Gen 0 greedy, 2×2 controls (`zeros`, non-monotonic hybrid `< 6`, smuggler, broken helper), LLM-authored `equal-share-v3`, and discrete `water-fill` (byte-identical across `P1` & `P2`). |
+| | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 256 | Deterministic demo (no LLM): implementation reflection under `P0`, waste-triggered spec ratchet `P0 -> P1`, pure spec tightening `P1 -> P2` (zero code change), anti-downgrade, and host rollback. |
 | **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 468 | 9 core runtime, concurrency & security tests. |
 | | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 991 steps, origin-bound swaps & live `cell.set` probes). |
-| | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 162 | End-to-end proof-carrying allocator 2×2 matrix, export-binding security, shell pinning, and self-reflective evolution. |
+| | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 219 | End-to-end 2×2 matrix, export-binding & shell-pinning security, `P0 -> P1 -> P2` ratchet, anti-downgrade, and host rollback. |
 | | [`scripts/verify.mjs`](./scripts/verify.mjs) | 183 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`). |
 
 **Core runtime (`src/` excluding generated contracts):** 1,577 lines across 4 files.
@@ -73,22 +73,35 @@ Runtime guarantees additionally tested in [`tests/core.test.ts`](./tests/core.te
 
 ---
 
-## 3. Motivating Example: Self-Reflective Proof-Carrying Allocator
+## 3. Motivating Example: Implementation & Specification Reflection (`P0 -> P1 -> P2`)
 
-In [`examples/allocator/`](./examples/allocator/demo.ts), the host seeds a fixed candidate repertoire in Session 1 state (four negative controls plus the verbatim LLM-authored `equal-share-v3` from a separate live synthesis run) and then sends only ordinary allocation workloads (`runAndReflect`). Inside the Worker, `agent` logs each outcome in its durable `history` cell, detects starvation on its own result (`[10, 10, 10], 12 -> [10, 2, 0]` under Gen 0 greedy), and initiates evolution itself via `cap.call("evolve", ...)` — proposing candidates from that repertoire with inline `lang: "ts"` source and `meta.proofDfy` until both host gates admit one. No LLM runs during this deterministic demo.
+`src/` knows **nothing** about proofs, Dafny, specifications, or allocators. Purely as an application over `preBootGate` + `shadowGate`, [`examples/allocator/`](./examples/allocator/demo.ts) demonstrates **two levels of reflection**:
 
-`src/` knows **nothing** about proofs, Dafny, or allocators. The application attaches two host gates:
-1. **`preBootGate`** verifies `exportName === "allocate"`, pins non-allocator modules to Gen 0 (so `agent` cannot rewrite its own shell to bypass `proto:allocator`), and runs `lsc gen`, `lsc gen-check`, static purity/zero-axiom audit, and `dafny verify --verify-included-files` against immutable [`obligation.dfy`](./examples/allocator/obligation.dfy) (Boundedness, Budget Conservation, and the 2-safety hyperproperty **Resource Monotonicity**) *before* any Worker boots.
-2. **`shadowGate`** checks empirical fairness and budget utilization inside the isolated shadow Worker.
+1. **Implementation reflection (under fixed root spec `P0`):** Gen 0 (`greedy`) satisfies immutable [`root.dfy`](./examples/allocator/root.dfy) (Boundedness, Budget Conservation, and the 2-safety hyperproperty **Resource Monotonicity**), but starves `[10, 10, 10], 12 -> [10, 2, 0]`. The Worker detects starvation and initiates `cap.call("evolve", ...)` across a pre-seeded repertoire:
+   - **All-zeros** passes formal `P0`, fails empirical fairness (`shadowGate`).
+   - **Hybrid (`budget < 6`)** passes *all three* empirical fairness probes, but fails formal monotonicity (`[5,0,0] -> [2,2,2]`) at `preBootGate` before any Worker boots.
+   - **LLM-authored `equal-share-v3`** passes both gates and commits — fixing starvation (`[4,4,4]`), yet exposing a new flaw on `[1, 1, 10], 12 -> [1, 1, 4]` (**6 units of budget wasted** while still satisfying `P0`!).
 
-| Candidate (proposed via `cap.call("evolve")`) | `preBootGate` (Formal Dafny) | `shadowGate` (Empirical Fairness) | Outcome |
-|---|---|---|---|
-| **All-zeros** (`[0,0,0]`) | **PASS** (all 3 obligations) | **FAIL** (starves everyone) | `rejected_shadow` — Gen 0 stays active |
-| **Hybrid (`budget < 6`)** (`[5,0,0]` → `[2,2,2]`) | **FAIL** (`ProveMonotonic` refuted) | *(passes all 3 empirical probes!)* | `rejected_preboot` — **no Worker booted** |
-| **Axiom smuggler / broken helper / export spoof / shell tamper** | **FAIL** (audit / `--verify-included-files` / binding / shell pin) | — | `rejected_preboot` — **no Worker booted** |
-| **Verbatim LLM-authored `equal-share-v3`** | **PASS** (0 errors, 0 assumes) | **PASS** (`[4,4,4]`, `[2,4,4]`, `[2,2,2,2]`) | **Committed live**; Turn 2 runs fair with 0 evolutions; rollback restores Gen 0 |
+2. **Specification reflection (ratcheting `P0 -> P1 -> P2`):** A running system can voluntarily **tighten the standard imposed on all future replacements** while remaining mechanically unable to weaken it. Before booting any Worker, [`harness.dfy`](./examples/allocator/harness.dfy) checks directly that:
+   - `NextSpec ==> PrevSpec` and `NextSpec ==> RootObligation` (**monotone strengthening**, discharged directly in the immutable host harness), and
+   - `allocate` satisfies `NextSpec` on all valid inputs (**constructive realizability**, ruling out vacuous `false`).
 
-Both `sourceTs` and `proofDfy` of `equal-share-v3` are preserved verbatim from a recorded live LLM synthesis trial, where the model kept its TypeScript byte-for-byte identical across 3 attempts and evolved only its *proof*. On `[1, 1, 10]` with budget `12`, it allocates `[1, 1, 4]` (leaving 6 units unused vs. greedy `[1, 1, 10]`) — illustrating that formal soundness and empirical utility remain distinct questions.
+| Spec Level | Formal Obligation (`preBootGate`) | `greedy` | `equal-share-v3` | `water-fill` |
+|---|---|---|---|---|
+| **`P0` (Root, immutable)** | Bounded + BudgetCap + Monotonic (2-safety) | Pass | Pass | Pass |
+| **`P1` (Ratchet 1)** | `P0` + **Work Conservation** (`Sum(a) == min(b, Sum(r))`) | Pass *(fails `shadowGate`: starves)* | **Fail** *(wastes 6)* | Pass |
+| **`P2` (Ratchet 2)** | `P1` + **Max-Min EF1 Fairness** (`a[i] < r[i] ==> a[j] <= a[i] + 1`) | **Fail** | **Fail** | Pass |
+
+The punchline happens between **`P1` and `P2`**, where **`water-fill` has byte-identical TypeScript source and Dafny proof** — only the future contract changes:
+
+| Proposal | Result | Why |
+|---|---|---|
+| `water-fill` under `P1` | **Accepted** | `P1 ==> P0`, `water-fill` proves `P1`, passes `shadowGate` |
+| *Identical* `water-fill` under `P2` | **Accepted** | `P2 ==> P1 ==> P0`; fairness is now a proved universal obligation |
+| *Identical* `water-fill` back under `P1` | **Rejected** (`preBootGate`, 0 Workers booted) | Downgrade: `P1` does not imply active `P2` |
+| Host `rollback()` to `P1`, then resubmit `P1` | **Accepted** | Only the host operator can step back to an earlier spec (still anchored to Root `P0`) |
+
+*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. `equal-share-v3`'s TypeScript source and core lemmas come from a separate live LLM synthesis trial, where the model kept its TypeScript byte-for-byte identical across 3 attempts and evolved only its proof. Having an LLM independently discover and formulate missing obligations like `P1`/`P2` is the natural next experiment.)*
 
 ---
 
@@ -98,7 +111,7 @@ Requires Node.js 24+, Dafny 4.11+, Quint 0.32+, and sibling checkouts of `../Lem
 
 ```bash
 npm run verify       # typecheck + Dafny (68 VCs) + Quint (+ 3 negative controls) + live MBT + core tests + allocator suite
-npm run demo         # run the self-reflective proof-carrying allocator demo
+npm run demo         # run the unified allocator & specification-ratcheting demo (P0 -> P1 -> P2)
 npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (requires Java)
 ```
 
@@ -110,7 +123,7 @@ npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (
 | `npm run verify:tlc` | Exhaustive TLC on `specs/kernel.qnt` + 3 TLC negative controls | **20.5M states / 2.82M distinct, 0 errors** + 3/3 violations caught |
 | `npm run test:mbt` | Live Quint MBT driving real Node 24 Workers (origin-bound swaps + `cell.set`) | **40 traces, 991 steps, 55 live `cell.set` probes** |
 | `npm run test:core` | Pre-boot, TOCTOU, shutdown, concurrent/failed boot, clone errors, stale/aborted origin, RCU | **9/9 passed** |
-| `npm run test:allocator` | Real `lsc` + Dafny `--verify-included-files` + Node 24 Workers (2×2 matrix + security + reflection) | Passed |
+| `npm run test:allocator` | Real `lsc` + Dafny `--verify-included-files` + Node 24 Workers (2×2 matrix, `P0 -> P1 -> P2` ratchet, rollback) | Passed |
 
 ---
 

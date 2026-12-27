@@ -1,10 +1,10 @@
 // =========================================================================
-// Immutable Root Obligations (P0) for Self-Strengthening `proto:allocator`
+// Immutable Root Obligations (P0) for `proto:allocator`
 //
 // Every generation — including Gen 0 and any generation after host rollback
-// — MUST satisfy `RootObligation`. A reflective agent may ratchet its active
-// specification strictly stronger (`P0 <- P1 <- P2 <- ...`), but can NEVER
-// weaken `RootObligation` or its currently active specification via `evolve`.
+// — MUST satisfy `RootObligation`. Forward `evolve` may ratchet the active
+// specification strictly stronger (`P0 -> P1 -> P2 -> ...`), but can NEVER
+// weaken `RootObligation` or the currently active generation's specification.
 // =========================================================================
 
 module RootObligation {

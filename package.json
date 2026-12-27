@@ -14,9 +14,7 @@
     "test:mbt": "node scripts/verify.mjs mbt",
     "test:core": "node scripts/verify.mjs core",
     "test:allocator": "node scripts/verify.mjs allocator",
-    "test:ratchet": "node --test tests/ratchet.test.ts",
     "demo": "node examples/allocator/demo.ts",
-    "demo:ratchet": "node examples/ratchet/demo.ts",
     "verify": "node scripts/verify.mjs all"
   }
 }

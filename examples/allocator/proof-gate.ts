@@ -11,7 +11,21 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const LEMMASCRIPT_ROOT = process.env.LEMMASCRIPT_ROOT ?? resolve(REPO_ROOT, "../LemmaScript");
 const LSC = process.env.LEMMASCRIPT_LSC ?? resolve(LEMMASCRIPT_ROOT, "tools/dist/lsc.js");
-const OBLIGATION_DFY = resolve(__dirname, "obligation.dfy");
+const ROOT_DFY = resolve(__dirname, "root.dfy");
+const HARNESS_DFY = resolve(__dirname, "harness.dfy");
+
+/** Default P0 root specification body wrapped by the host into `PrevSpec` / `NextSpec`. */
+export const ROOT_SPEC_DFY = `
+  predicate Pointwise(requests: seq<int>, budget: int, alloc: seq<int>)
+  {
+    RootObligation.Pointwise(requests, budget, alloc)
+  }
+
+  predicate Relational(requests: seq<int>, b1: int, b2: int, a1: seq<int>, a2: seq<int>)
+  {
+    RootObligation.Relational(requests, b1, b2, a1, a2)
+  }
+`;
 
 function resolveDafnyBin(): string {
   if (process.env.DAFNY_BIN) return process.env.DAFNY_BIN;
@@ -31,7 +45,7 @@ const FORBIDDEN_TS: Array<[RegExp, string]> = [
   [/\bfetch\b/, "fetch()"],
   [/\basync\b|\bawait\b|\bclass\b/, "async/await/class"],
   [/\bassume\b|\baxiom\b/, "assume/axiom"],
-  [/\bHostObligation_/, "reserved HostObligation_"],
+  [/\bHostCheck_/, "reserved HostCheck_"],
 ];
 
 const FORBIDDEN_DFY: Array<[RegExp, string]> = [
@@ -41,12 +55,13 @@ const FORBIDDEN_DFY: Array<[RegExp, string]> = [
   [/:\s*extern\b/, "{:extern}"],
   [/\bdecreases\s*\*/, "decreases *"],
   [/\bexpect\b/, "expect"],
-  [/\binclude\b|\bmodule\b/, "include/module"],
-  [/\bHostObligation_/, "reserved HostObligation_"],
-  [
-    /\b(function|predicate|lemma|method|datatype|type|const)\b[^(\n{;]*\b(HostSum|HostValidRequests)\b/,
-    "redefinition of HostSum/HostValidRequests",
-  ],
+  [/\b(include|module|import)\b/, "include/module/import"],
+  [/\bHostCheck_/, "reserved HostCheck_"],
+];
+
+const FORBIDDEN_SPEC_EXTRA: Array<[RegExp, string]> = [
+  [/\b(PrevSpec|NextSpec)\b/, "PrevSpec/NextSpec reference inside specDfy"],
+  [/\b(class|trait|method|newtype|abstract|refines|extends)\b/, "imperative/module construct in specDfy"],
 ];
 
 function stripTsComments(src: string): string {
@@ -60,24 +75,64 @@ function stripTsComments(src: string): string {
     .join("\n");
 }
 
-function stripDfyComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/.*$/gm, "");
+function stripDfy(src: string): { ok: true; clean: string } | { ok: false; error: string } {
+  if (/@"/.test(src)) return { ok: false, error: "Verbatim @\"...\" strings forbidden in candidate Dafny" };
+  const clean = src
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/.*$/gm, "")
+    .replace(/"(?:\\.|[^"\\])*"/g, "\"\"")
+    .replace(/'(?:\\.|[^'\\])*'/g, "''");
+  return { ok: true, clean };
 }
 
-/** Verify an inline LemmaScript TS allocator + Dafny proof against immutable `obligation.dfy`. */
-export function verifyAllocatorProof(
-  sourceTs: string,
-  proofDfy: string,
+function balancedBraces(clean: string): boolean {
+  let depth = 0;
+  for (const ch of clean) {
+    if (ch === "{") depth++;
+    else if (ch === "}" && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+function auditSpecDfy(specDfy: string): GateResult {
+  const s = stripDfy(specDfy);
+  if (!s.ok) return { ok: false, error: s.error };
+  if (!balancedBraces(s.clean)) return { ok: false, error: "Unbalanced braces in specDfy (module-escape guard)" };
+  for (const [re, label] of [...FORBIDDEN_DFY, ...FORBIDDEN_SPEC_EXTRA]) {
+    if (re.test(s.clean)) return { ok: false, error: `Forbidden Dafny construct in specDfy: ${label}` };
+  }
+  return { ok: true };
+}
+
+function auditProofDfy(proofDfy: string): GateResult {
+  const s = stripDfy(proofDfy);
+  if (!s.ok) return { ok: false, error: s.error };
+  for (const [re, label] of FORBIDDEN_DFY) {
+    if (re.test(s.clean)) return { ok: false, error: `Forbidden Dafny construct: ${label}` };
+  }
+  return { ok: true };
+}
+
+function wrapSpecModule(name: "PrevSpec" | "NextSpec", body: string): string {
+  return `include "root.dfy"\n\nmodule ${name} {\n  import opened RootObligation\n\n${body.trim()}\n}\n`;
+}
+
+/**
+ * Verify a candidate `(nextSpecDfy, sourceTs, proofDfy)` against active `prevSpecDfy`
+ * and immutable `RootObligation` (`root.dfy` + `harness.dfy`) BEFORE any Worker boots.
+ */
+export function verifyAllocatorCandidate(
+  input: { prevSpecDfy: string; nextSpecDfy: string; sourceTs: string; proofDfy: string },
   options: { timeoutMs?: number; verificationTimeLimitSec?: number } = {},
 ): GateResult & { stage?: string; durationMs: number } {
   const start = Date.now();
-  const timeoutMs = options.timeoutMs ?? 45_000;
-  const vLimit = options.verificationTimeLimitSec ?? 15;
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const vLimit = options.verificationTimeLimitSec ?? 20;
 
-  if (!sourceTs.includes("//@ backend dafny")) {
+  if (!input.sourceTs.includes("//@ backend dafny")) {
     return { ok: false, stage: "audit_ts", error: "Missing `//@ backend dafny`", durationMs: Date.now() - start };
   }
-  const tsCode = stripTsComments(sourceTs);
+  const tsCode = stripTsComments(input.sourceTs);
   for (const [re, label] of FORBIDDEN_TS) {
     if (re.test(tsCode)) {
       return { ok: false, stage: "audit_ts", error: `Forbidden TS construct: ${label}`, durationMs: Date.now() - start };
@@ -87,11 +142,12 @@ export function verifyAllocatorProof(
     return { ok: false, stage: "audit_ts", error: "Top-level mutable let/var forbidden", durationMs: Date.now() - start };
   }
 
-  const dfyBefore = stripDfyComments(proofDfy);
-  for (const [re, label] of FORBIDDEN_DFY) {
-    if (re.test(dfyBefore)) {
-      return { ok: false, stage: "audit_dfy", error: `Forbidden Dafny construct: ${label}`, durationMs: Date.now() - start };
-    }
+  for (const [label, res] of [
+    ["audit_spec", auditSpecDfy(input.prevSpecDfy)],
+    ["audit_spec", auditSpecDfy(input.nextSpecDfy)],
+    ["audit_dfy", auditProofDfy(input.proofDfy)],
+  ] as const) {
+    if (!res.ok) return { ok: false, stage: label, error: res.error, durationMs: Date.now() - start };
   }
 
   const dir = mkdtempSync(join(tmpdir(), "theseus-pcc-"));
@@ -99,8 +155,8 @@ export function verifyAllocatorProof(
     const tsPath = join(dir, "candidate.ts");
     const genPath = join(dir, "candidate.dfy.gen");
     const dfyPath = join(dir, "candidate.dfy");
-    const oblPath = join(dir, "obligation.dfy");
-    writeFileSync(tsPath, sourceTs, "utf8");
+    const harnessPath = join(dir, "harness.dfy");
+    writeFileSync(tsPath, input.sourceTs, "utf8");
 
     const gen = spawnSync(process.execPath, [LSC, "gen", "--backend=dafny", tsPath], {
       cwd: dir,
@@ -117,16 +173,12 @@ export function verifyAllocatorProof(
     }
 
     const generated = readFileSync(genPath, "utf8");
-    const fullDfy = proofDfy.trim().startsWith("// Generated by lsc")
-      ? `${proofDfy.trim()}\n`
-      : `${generated.trimEnd()}\n\n// --- Candidate proof ---\n${proofDfy.trim()}\n`;
+    const fullDfy = `${generated.trimEnd()}\n\n// --- Candidate proof ---\n${input.proofDfy.trim()}\n`;
     writeFileSync(dfyPath, fullDfy, "utf8");
 
-    const dfyClean = stripDfyComments(fullDfy);
-    for (const [re, label] of FORBIDDEN_DFY) {
-      if (re.test(dfyClean)) {
-        return { ok: false, stage: "audit_dfy", error: `Forbidden Dafny construct: ${label}`, durationMs: Date.now() - start };
-      }
+    const fullAudit = auditProofDfy(fullDfy);
+    if (!fullAudit.ok) {
+      return { ok: false, stage: "audit_dfy", error: fullAudit.error, durationMs: Date.now() - start };
     }
 
     const check = spawnSync(process.execPath, [LSC, "gen-check", "--backend=dafny", tsPath], {
@@ -143,10 +195,14 @@ export function verifyAllocatorProof(
       };
     }
 
-    copyFileSync(OBLIGATION_DFY, oblPath);
+    copyFileSync(ROOT_DFY, join(dir, "root.dfy"));
+    copyFileSync(HARNESS_DFY, harnessPath);
+    writeFileSync(join(dir, "prev_spec.dfy"), wrapSpecModule("PrevSpec", input.prevSpecDfy), "utf8");
+    writeFileSync(join(dir, "next_spec.dfy"), wrapSpecModule("NextSpec", input.nextSpecDfy), "utf8");
+
     const args = ["verify", "--verify-included-files", "--verification-time-limit", String(vLimit)];
     if (process.env.DAFNY_SOLVER_PATH) args.push("--solver-path", process.env.DAFNY_SOLVER_PATH);
-    args.push(oblPath);
+    args.push(harnessPath);
 
     const dafny = spawnSync(resolveDafnyBin(), args, { cwd: dir, encoding: "utf8", timeout: timeoutMs });
     const out = `${dafny.stdout ?? ""}\n${dafny.stderr ?? ""}`.trim();
@@ -164,19 +220,31 @@ export function verifyAllocatorProof(
   }
 }
 
+/** Read the active generation's verified specification metadata (`specName`, `specDfy`). */
+export function getActiveSpecMeta(vessel: Vessel, genId = vessel.getActiveGenId()): {
+  specName: string;
+  specDfy: string;
+} {
+  const bp = vessel.getBlueprint(genId);
+  const contrib = bp?.contributions.find(c => c.protocolId === "proto:allocator");
+  const mod = contrib ? bp?.modules.find(m => m.id === contrib.moduleId) : undefined;
+  return {
+    specName: typeof mod?.meta?.specName === "string" ? mod.meta.specName : "P0:root",
+    specDfy: typeof mod?.meta?.specDfy === "string" ? mod.meta.specDfy : ROOT_SPEC_DFY,
+  };
+}
+
 /**
- * Host `preBootGate` for `proto:allocator`:
- * Verifies the inline TypeScript module (`lang: "ts"`), `exportName === "allocate"`, and
- * `meta.proofDfy` BEFORE any Worker boots.
- *
- * By default (`pinNonAllocatorModules: true`), also pins every non-allocator module and
- * protocol to Gen 0 so a self-modifying agent can freely evolve `proto:allocator` under
- * `obligation.dfy` without being able to rewrite its host shell to bypass the protocol.
+ * Host `preBootGate` for `proto:allocator` (zero edits to `src/`):
+ *   - Enforces single pure `lang: "ts"` contributor bound to `exportName === "allocate"`,
+ *   - Pins all non-allocator shell modules to Gen 0,
+ *   - Verifies `NextSpec ==> PrevSpec`, `NextSpec ==> RootObligation`, and `allocate` satisfies
+ *     `NextSpec` on all valid inputs BEFORE any Worker Thread boots.
  */
 export function createAllocatorPreBootGate(
   options: { pinNonAllocatorModules?: boolean } = {},
 ): NonNullable<VesselOptions["preBootGate"]> {
-  const pinNonAllocator = options.pinNonAllocatorModules ?? true;
+  const pinShell = options.pinNonAllocatorModules ?? true;
   return async (vessel: Vessel, bp: Blueprint, meta): Promise<GateResult> => {
     const contribs = bp.contributions.filter(c => c.protocolId === "proto:allocator");
     if (contribs.length !== 1) {
@@ -196,19 +264,18 @@ export function createAllocatorPreBootGate(
     if (mod.caps.length > 0) {
       return { ok: false, error: `Allocator module must be pure (caps: []), got ${JSON.stringify(mod.caps)}` };
     }
-    if (!meta.isBootstrap && pinNonAllocator) {
+    if (!meta.isBootstrap && pinShell) {
       const bp0 = vessel.getBlueprint(0);
       if (bp0) {
         const g0AllocIds = new Set(
           bp0.contributions.filter(c => c.protocolId === "proto:allocator").map(c => c.moduleId),
         );
-        const expectedShell = bp0.modules
-          .filter(m => !g0AllocIds.has(m.id))
-          .map(m => ({ id: m.id, caps: m.caps, source: m.source, filePath: m.filePath, lang: m.lang }));
-        const actualShell = bp.modules
-          .filter(m => m.id !== allocModId)
-          .map(m => ({ id: m.id, caps: m.caps, source: m.source, filePath: m.filePath, lang: m.lang }));
-        if (JSON.stringify(actualShell) !== JSON.stringify(expectedShell)) {
+        const strip = (m: Blueprint["modules"][number]) => ({
+          id: m.id, caps: m.caps, source: m.source, filePath: m.filePath, lang: m.lang,
+        });
+        const expected = bp0.modules.filter(m => !g0AllocIds.has(m.id)).map(strip);
+        const actual = bp.modules.filter(m => m.id !== allocModId).map(strip);
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) {
           return {
             ok: false,
             error: "Non-allocator modules are pinned to Gen 0; only the proto:allocator module may change",
@@ -216,11 +283,14 @@ export function createAllocatorPreBootGate(
         }
       }
     }
+
+    const nextSpecDfy = typeof mod.meta?.specDfy === "string" ? mod.meta.specDfy : ROOT_SPEC_DFY;
     const proofDfy = mod.meta?.proofDfy;
     if (typeof proofDfy !== "string" || proofDfy.trim().length === 0) {
       return { ok: false, error: `Allocator module "${mod.id}" missing meta.proofDfy` };
     }
-    const res = verifyAllocatorProof(mod.source, proofDfy);
+    const prevSpecDfy = meta.isBootstrap ? ROOT_SPEC_DFY : getActiveSpecMeta(vessel).specDfy;
+    const res = verifyAllocatorCandidate({ prevSpecDfy, nextSpecDfy, sourceTs: mod.source, proofDfy });
     return res.ok ? { ok: true } : { ok: false, error: `[${res.stage}] ${res.error}` };
   };
 }
@@ -239,7 +309,7 @@ export const FAIRNESS_PROBES: FairnessProbe[] = [
   { name: "tight-spread", requests: [5, 5, 5, 5], budget: 8, minPerRequester: 1, minTotalAllocated: 7 },
 ];
 
-/** Host `shadowGate` enforcing empirical fairness & budget utilization inside the shadow Worker. */
+/** Host `shadowGate` enforcing empirical fairness & utilization inside the isolated shadow Worker. */
 export function createAllocatorShadowGate(
   probes: FairnessProbe[] = FAIRNESS_PROBES,
 ): NonNullable<VesselOptions["shadowGate"]> {

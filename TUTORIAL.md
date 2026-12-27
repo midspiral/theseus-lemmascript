@@ -19,33 +19,32 @@ specs/
   kernel.qnt           Contract-linked transition model (7 global safety invariants)
   bug_*.qnt            3 negative controls (aborted commit, skipped pre-boot, broken RCU)
 examples/allocator/
-  obligation.dfy       Immutable host obligations (Boundedness, BudgetCap, Monotonicity)
+  root.dfy             Immutable root obligations P0 (Boundedness, BudgetCap, Monotonicity)
+  harness.dfy          Immutable ratchet harness (NextSpec ==> PrevSpec, NextSpec ==> Root, realizability)
   proof-gate.ts        Application preBootGate (LemmaScript + Dafny) & shadowGate (fairness)
-  candidates.ts        Gen 0 greedy, 2x2 controls, and verbatim LLM equal-share-v3
-  demo.ts              Deterministic demo: Worker detects starvation and initiates cap.call("evolve") from a candidate repertoire
+  candidates.ts        Specs (P0/P1/P2), 2x2 controls, equal-share-v3, and byte-identical P1/P2 water-fill
+  demo.ts              Deterministic demo: P0 code evolution, P0->P1->P2 spec ratcheting, anti-downgrade & rollback
 tests/
   core.test.ts         9 core runtime, concurrency & security tests
   kernel_mbt.test.ts   Live Quint MBT conformance (40 traces, 991 steps on real Workers)
-  allocator.test.ts    End-to-end proof-carrying allocator 2x2 matrix, export-binding & shell-pinning checks
+  allocator.test.ts    End-to-end 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
 ```
 
 ---
 
 ## 2. Three Execution Traces
 
-### Trace A — Self-Reflective Evolution (`runAndReflect` in `examples/allocator/demo.ts`)
+### Trace A — Implementation & Specification Reflection (`examples/allocator/demo.ts`)
 
-1. Host boots `Vessel` with `GEN0_GREEDY` and two host gates (`preBootGate`, `shadowGate`).
-   - Inside `Vessel.boot()` ([`src/vessel.ts`](./src/vessel.ts)), `preBootGate` verifies Gen 0's inline TypeScript + `meta.proofDfy` via LemmaScript and Dafny **before** spawning Gen 0's Worker. Only once `spawnWorker(0)` reports `ready` does `gen0.committed` flip to `true`.
-2. Host calls `vessel.runStep(1, { moduleId: "agent", exportName: "runAndReflect" }, { requests: [10, 10, 10], budget: 12 })`.
-   - `canStartStep` pins `Step #1` for Session `1` onto `genId = 0`.
-   - Inside Worker 0, `agent.runAndReflect` invokes `proto:allocator` (`cap.call("protocol.invoke", ...)`), receiving `[10, 2, 0]`, and writes the result to durable Session 1 cell `history` (checked by `canApplyLiveEffect`).
-3. `agent.runAndReflect` checks its own result, detects starvation (`requests[2] === 10` got `0`), reads its current blueprint via `cap.call("blueprint.get")`, and initiates `cap.call("evolve", { blueprint: nextBp })` across a pre-seeded candidate repertoire in Session 1 state (no LLM runs in the deterministic demo):
-   - `alloc-zeros`: passes `preBootGate` (`preBootPassed = true`), boots shadow Worker, fails `shadowGate` (`rejected_shadow`), shadow Worker terminated.
-   - `alloc-hybrid-nonmono`: fails `preBootGate` (`ProveMonotonic` refuted by Dafny), **zero shadow Worker booted** (`rejected_preboot`).
-   - `alloc-smuggler` / `alloc-broken-helper`: rejected at `preBootGate` before Worker boot.
-   - `alloc-equal-share-v3`: passes `preBootGate` (0 errors, 0 assumes) and `shadowGate` (`[4,4,4]`, `[2,4,4]`, `[2,2,2,2]`), atomically commits as the new active generation!
-4. `Step #1` finishes cleanly on its RCU-pinned Gen 0. On Turn 2, `runStep` pins to the newly committed generation, receives `[4, 4, 4]`, observes zero starvation, and triggers no further evolution.
+1. Host boots `Vessel` with `GEN0_GREEDY` under `P0:root` and two host gates (`preBootGate`, `shadowGate`).
+   - Inside `Vessel.boot()` ([`src/vessel.ts`](./src/vessel.ts)), `preBootGate` verifies Gen 0's inline TypeScript + `meta.proofDfy` against immutable `root.dfy` and `harness.dfy` **before** spawning Gen 0's Worker. Only once `spawnWorker(0)` reports `ready` does `gen0.committed` flip to `true`.
+2. **Implementation reflection under fixed `P0`:** Host sends `[10, 10, 10], budget = 12` to `agent.runAndReflect`. Gen 0 returns `[10, 2, 0]` (starvation), logs to durable `history`, and initiates `cap.call("evolve", ...)` across a pre-seeded repertoire:
+   - `alloc-zeros`: passes `preBootGate` (`P0`), fails `shadowGate` (`rejected_shadow`).
+   - `alloc-hybrid-nonmono`: fails `preBootGate` (monotonicity refuted by Dafny), **zero shadow Worker booted**.
+   - `alloc-smuggler` / `alloc-broken-helper`: rejected at `preBootGate`.
+   - `alloc-equal-share-v3`: passes both gates and commits live under `P0`.
+3. **Specification reflection (`P0 -> P1 -> P2`):** On `[1, 1, 10], budget = 12`, `equal-share-v3` returns `[1, 1, 4]` (wasting 6 units despite satisfying `P0`). The Worker initiates Ratchet 1 (`P0 -> P1:work-conserving`): `equal-share-v3` fails `preBootGate`, `greedy` passes `preBootGate` but fails `shadowGate`, and `water-fill` commits. Next, submitting **byte-identical `water-fill` TS & proof** under `P2:work-conserving+maxmin-ef1` tightens the active spec with zero code change.
+4. **Anti-downgrade vs. host rollback:** While `P2` is active, resubmitting identical `water-fill` under `P1` (or `equal-share-v3` under `P0`, or vacuous `false`, or brace-escape) is rejected at `preBootGate` before any Worker boots. Host `vessel.rollback()` steps back to `P1` (making `water-fill` under `P1` accepted again), and rolling back again restores unbrickable Gen 0 (`P0`) while preserving durable Session 1 history.
 
 ### Trace B — Two-Gate Admission Inside `Vessel.evolve()` (`src/vessel.ts`)
 
@@ -70,12 +69,12 @@ tests/
 
 To attach proof-carrying obligations to a new protocol `proto:my-policy` **without touching `src/`**:
 
-1. Define an immutable host harness `obligation.dfy` (`include "candidate.dfy"`) stating your obligations over the required export.
+1. Define an immutable host root (`root.dfy`) + ratchet harness (`harness.dfy`) stating your root obligations and direct `NextSpec ==> PrevSpec` / `NextSpec ==> Root` / realizability checks.
 2. Supply a `preBootGate` in `new Vessel(bp0, { preBootGate, shadowGate })` that:
    - locates the `proto:my-policy` contributor in `blueprint.contributions`,
-   - checks `contrib.exportName` matches the exact function proved in `obligation.dfy`,
-   - extracts `mod.source` (`lang: "ts"`) and `mod.meta?.proofDfy`,
-   - runs `lsc gen`, `lsc gen-check`, axiom/purity audit, and `dafny verify --verify-included-files obligation.dfy`.
+   - checks `contrib.exportName` matches the exact function proved in `harness.dfy`,
+   - extracts `mod.source` (`lang: "ts"`), `mod.meta?.specDfy`, and `mod.meta?.proofDfy` (reading `PrevSpec` from `vessel.getBlueprint(vessel.getActiveGenId())`),
+   - runs `lsc gen`, `lsc gen-check`, axiom/purity/brace-balance audits, and `dafny verify --verify-included-files harness.dfy`.
 3. Supply a `shadowGate` for empirical / performance / utility checks that live outside formal soundness.
 
 ---
@@ -89,7 +88,7 @@ npm run verify:quint    # lemmascript-quint check + Quint sim + 3 negative contr
 npm run verify:tlc      # Exhaustive TLC (20.5M states) + 3 TLC negative controls
 npm run test:mbt        # Live Quint MBT conformance against real Node 24 Workers (40 traces)
 npm run test:core       # 9 core runtime, TOCTOU, shutdown, concurrent-boot, aborted-commit & security tests
-npm run test:allocator  # Proof-carrying allocator 2x2 matrix, export-binding, shell-pinning & self-reflection
-npm run demo            # Self-reflective allocator demonstration
+npm run test:allocator  # Consolidated 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
+npm run demo            # Consolidated allocator & specification-ratcheting demo (P0->P1->P2)
 npm run verify          # Run all CI checks (excluding TLC)
 ```
