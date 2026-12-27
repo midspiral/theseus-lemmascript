@@ -8,7 +8,7 @@ This walkthrough covers the entire codebase in reading order — four source fil
 
 ```
 src/
-  kernel.ts            Pure verified guards (open protocols, caps, swap, RCU, effects)
+  kernel.ts            Pure verified guards (open protocols, caps, swap, Read-Copy-Update (RCU), effects)
   kernel.contracts.qnt Auto-generated Quint contracts (`lemmascript-quint check src/kernel.ts`)
   types.ts             Blueprint, ModuleBundle (lang:"js"|"ts", opaque meta), VesselOptions
   worker.mjs           Node 24 Worker Thread loader + cap.call bridge
@@ -86,7 +86,7 @@ To attach proof-carrying obligations to a new protocol `proto:my-policy` **witho
 npm run typecheck       # TypeScript strict typecheck across src/, examples/, tests/
 npm run verify:dafny    # lsc gen-check + axiom check + dafny verify proofs/src/kernel.dfy
 npm run verify:quint    # lemmascript-quint check + Quint sim + 3 negative controls
-npm run verify:tlc      # Exhaustive TLC (21.8M states) + 3 TLC negative controls
+npm run verify:tlc      # Exhaustive TLC (20.5M states) + 3 TLC negative controls
 npm run test:mbt        # Live Quint MBT conformance against real Node 24 Workers (40 traces)
 npm run test:core       # 9 core runtime, TOCTOU, shutdown, concurrent-boot, aborted-commit & security tests
 npm run test:allocator  # Proof-carrying allocator 2x2 matrix, export-binding, shell-pinning & self-reflection

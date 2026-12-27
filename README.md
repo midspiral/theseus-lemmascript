@@ -10,7 +10,7 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 - **Generations** give every change an immutable identity (`Blueprint` + `GenRecord`).
 - **Admission gates** determine *when* evidence is required (`preBootGate` before Worker boot; `shadowGate` inside an isolated shadow Worker before commit), while the application decides *what* constitutes evidence.
 - **Capabilities** constrain authority monotonically (no unheld capability, never `cap:root`).
-- **Pinning and rollback** preserve continuity and recovery (RCU step pinning, split-phase async reclamation, and unbrickable rollback falling back to Generation 0).
+- **Pinning and rollback** preserve continuity and recovery (Read-Copy-Update (RCU) step pinning, split-phase async reclamation, and unbrickable rollback falling back to Generation 0).
 
 ---
 
