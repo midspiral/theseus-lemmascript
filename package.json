@@ -4,17 +4,14 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Ship-of-Theseus self-modifying, hot-swappable, open-protocol agent harness verified with LemmaScript and lemmascript-quint",
+  "description": "Theseus Essence — minimal verified kernel for reasonable reflection with LemmaScript, Dafny, Quint, and Node 24 Worker Threads",
   "scripts": {
     "typecheck": "node scripts/verify.mjs typecheck",
     "verify:dafny": "node scripts/verify.mjs dafny",
     "verify:quint": "node scripts/verify.mjs quint",
-    "verify:tlc": "node scripts/verify.mjs tlc",
-    "verify:mutate": "node scripts/verify.mjs mutate",
-    "test:mbt": "node scripts/verify.mjs mbt",
-    "test:e2e": "node scripts/verify.mjs e2e",
-    "demo": "node demo/run-demo.ts",
-    "chat": "node --env-file=.env demo/chat.ts",
+    "test:core": "node scripts/verify.mjs core",
+    "test:allocator": "node scripts/verify.mjs allocator",
+    "demo": "node examples/allocator/demo.ts",
     "verify": "node scripts/verify.mjs all"
   }
 }
