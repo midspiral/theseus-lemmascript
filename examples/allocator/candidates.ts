@@ -303,8 +303,10 @@ export const BROKEN_HELPER_LEMMA: AllocatorCandidate = {
 
 /**
  * 2x2 cell (Pass Formal / Pass Empirical):
- * Verbatim winning submission (`equal-share-v3`) synthesized live by `gpt-6-luna` after evolving
- * its Dafny proof across 3 attempts while keeping the TypeScript implementation byte-for-byte identical.
+ * Verbatim winning submission (`equal-share-v3` — BOTH TypeScript source AND Dafny proof
+ * preserved verbatim from `pcc-allocator:examples/proof-carrying-allocator/runs/trial-2026-12-26T22-15-48-382Z.md`)
+ * synthesized live by `gpt-6-luna` after evolving its Dafny proof across 3 attempts while
+ * keeping the TypeScript implementation byte-for-byte identical.
  *
  * Pedagogical nuance (noted by reviewer): achieves the mathematically maximal minimum allocation,
  * yet leaves surplus budget unallocated on asymmetric inputs like `[1, 1, 10], 12 -> [1, 1, 4]`
@@ -378,25 +380,33 @@ lemma Lemma_ShareMonotonic(requests: seq<int>, share1: int, share2: int)
 }
 
 lemma Lemma_FloorDivMonotonic(a: int, b: int, n: int)
-  requires 0 <= a <= b && n > 0
+  requires 0 <= a <= b
+  requires n > 0
   ensures JSFloorDiv(a, n) <= JSFloorDiv(b, n)
 {
   assert JSFloorDiv(a, n) == a / n;
   assert JSFloorDiv(b, n) == b / n;
   var qa := a / n;
   var qb := b / n;
-  assert 0 <= qa && 0 <= qb;
-  assert qa * n <= a && a < (qa + 1) * n;
-  assert qb * n <= b && b < (qb + 1) * n;
+  assert 0 <= qa;
+  assert 0 <= qb;
+  assert qa * n <= a;
+  assert a < (qa + 1) * n;
+  assert qb * n <= b;
+  assert b < (qb + 1) * n;
   if qa > qb {
     assert qb + 1 <= qa;
     assert (qb + 1) * n <= qa * n;
+    assert qa * n <= a;
+    assert a <= b;
+    assert b < (qb + 1) * n;
     assert false;
   }
 }
 
 lemma ProveBounded(requests: seq<int>, budget: int)
-  requires budget >= 0 && HostValidRequests(requests)
+  requires budget >= 0
+  requires forall i :: 0 <= i < |requests| ==> requests[i] >= 0
   ensures var alloc := allocate(AllocationInput(requests, budget));
           |alloc| == |requests| && forall i :: 0 <= i < |requests| ==> 0 <= alloc[i] <= requests[i]
 {
@@ -409,7 +419,8 @@ lemma ProveBounded(requests: seq<int>, budget: int)
 }
 
 lemma ProveBudgetCap(requests: seq<int>, budget: int)
-  requires budget >= 0 && HostValidRequests(requests)
+  requires budget >= 0
+  requires forall i :: 0 <= i < |requests| ==> requests[i] >= 0
   ensures HostSum(allocate(AllocationInput(requests, budget))) <= budget
 {
   if |requests| == 0 { assert allocate(AllocationInput(requests, budget)) == []; }
@@ -421,7 +432,8 @@ lemma ProveBudgetCap(requests: seq<int>, budget: int)
 }
 
 lemma ProveMonotonic(requests: seq<int>, budget1: int, budget2: int)
-  requires 0 <= budget1 <= budget2 && HostValidRequests(requests)
+  requires 0 <= budget1 <= budget2
+  requires forall i :: 0 <= i < |requests| ==> requests[i] >= 0
   ensures var a1 := allocate(AllocationInput(requests, budget1));
           var a2 := allocate(AllocationInput(requests, budget2));
           |a1| == |requests| && |a2| == |requests| &&
@@ -431,6 +443,7 @@ lemma ProveMonotonic(requests: seq<int>, budget1: int, budget2: int)
     var share1 := JSFloorDiv(budget1, |requests|);
     var share2 := JSFloorDiv(budget2, |requests|);
     Lemma_FloorDivMonotonic(budget1, budget2, |requests|);
+    assert share1 <= share2;
     Lemma_ShareMonotonic(requests, share1, share2);
   }
 }

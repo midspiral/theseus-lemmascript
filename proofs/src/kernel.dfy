@@ -41,7 +41,8 @@ function hasModule(mods: seq<ModuleSpec>, id: string): bool
   if (|mods| == 0) then
     false
   else
-    ((mods[0].id == id) || hasModule(mods[1..], id))
+    var h := mods[0];
+    ((h.id == id) || hasModule(mods[1..], id))
 }
 
 lemma hasModule_ensures(mods: seq<ModuleSpec>, id: string)
@@ -67,7 +68,8 @@ function hasProtocol(protos: seq<ProtocolDef>, id: string): bool
   if (|protos| == 0) then
     false
   else
-    ((protos[0].id == id) || hasProtocol(protos[1..], id))
+    var h := protos[0];
+    ((h.id == id) || hasProtocol(protos[1..], id))
 }
 
 lemma hasProtocol_ensures(protos: seq<ProtocolDef>, id: string)
@@ -108,7 +110,8 @@ function hasContribKey(contribs: seq<Contribution>, protocolId: string, id: stri
   if (|contribs| == 0) then
     false
   else
-    (((contribs[0].protocolId == protocolId) && (contribs[0].id == id)) || hasContribKey(contribs[1..], protocolId, id))
+    var h := contribs[0];
+    (((h.protocolId == protocolId) && (h.id == id)) || hasContribKey(contribs[1..], protocolId, id))
 }
 
 lemma hasContribKey_ensures(contribs: seq<Contribution>, protocolId: string, id: string)
@@ -280,7 +283,8 @@ function hasRunningStep(steps: seq<Step>, stepId: int): bool
   if (|steps| == 0) then
     false
   else
-    (((steps[0].stepId == stepId) && !(steps[0].aborting)) || hasRunningStep(steps[1..], stepId))
+    var h := steps[0];
+    (((h.stepId == stepId) && !(h.aborting)) || hasRunningStep(steps[1..], stepId))
 }
 
 lemma hasRunningStep_ensures(steps: seq<Step>, stepId: int)

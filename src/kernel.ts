@@ -81,7 +81,8 @@ export function hasModule(mods: ModuleSpec[], id: string): boolean {
   //@ verify
   //@ ensures \result <==> exists(i, 0 <= i && i < mods.length && mods[i].id === id)
   if (mods.length === 0) return false;
-  if (mods[0].id === id) return true;
+  const h = mods[0];
+  if (h.id === id) return true;
   return hasModule(mods.slice(1), id);
 }
 
@@ -89,7 +90,8 @@ export function hasProtocol(protos: ProtocolDef[], id: string): boolean {
   //@ verify
   //@ ensures \result <==> exists(i, 0 <= i && i < protos.length && protos[i].id === id)
   if (protos.length === 0) return false;
-  if (protos[0].id === id) return true;
+  const h = protos[0];
+  if (h.id === id) return true;
   return hasProtocol(protos.slice(1), id);
 }
 
@@ -105,7 +107,8 @@ export function hasContribKey(contribs: Contribution[], protocolId: string, id: 
   //@ verify
   //@ ensures \result <==> exists(i, 0 <= i && i < contribs.length && contribs[i].protocolId === protocolId && contribs[i].id === id)
   if (contribs.length === 0) return false;
-  if (contribs[0].protocolId === protocolId && contribs[0].id === id) return true;
+  const h = contribs[0];
+  if (h.protocolId === protocolId && h.id === id) return true;
   return hasContribKey(contribs.slice(1), protocolId, id);
 }
 
@@ -275,7 +278,8 @@ export function hasRunningStep(steps: Step[], stepId: number): boolean {
   //@ verify
   //@ ensures \result <==> exists(i, 0 <= i && i < steps.length && steps[i].stepId === stepId && !steps[i].aborting)
   if (steps.length === 0) return false;
-  if (steps[0].stepId === stepId && !steps[0].aborting) return true;
+  const h = steps[0];
+  if (h.stepId === stepId && !h.aborting) return true;
   return hasRunningStep(steps.slice(1), stepId);
 }
 

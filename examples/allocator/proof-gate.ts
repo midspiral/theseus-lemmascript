@@ -174,6 +174,12 @@ export function createAllocatorPreBootGate(): NonNullable<VesselOptions["preBoot
     if (contribs.length !== 1) {
       return { ok: false, error: `Expected exactly 1 proto:allocator contributor, got ${contribs.length}` };
     }
+    if (contribs[0].exportName !== "allocate") {
+      return {
+        ok: false,
+        error: `Allocator contribution must bind verified exportName "allocate", got "${contribs[0].exportName}"`,
+      };
+    }
     const mod = bp.modules.find(m => m.id === contribs[0].moduleId);
     if (!mod || mod.lang !== "ts" || typeof mod.source !== "string") {
       return { ok: false, error: `Allocator module "${contribs[0].moduleId}" must provide inline lang: "ts" source` };

@@ -308,3 +308,66 @@ test("6. RCU step pinning, multi-hop unbrickable rollback, stale-proposal reject
   assert.equal(vessel.getRollbackGenId(), -1);
   await vessel.shutdown();
 });
+
+test("7. Failed bootstrap leaves Gen 0 uncommitted; non-cloneable step payload does not wedge session; stale origin rejected", async () => {
+  // 7a. Failed bootstrap (syntax error in Gen 0 Worker) must leave Gen 0 uncommitted & unusable
+  const badBoot = new Vessel({
+    modules: [{ id: "broken", caps: [], source: "export function ( { syntax error" }],
+    protocols: [],
+    contributions: [],
+  });
+  await assert.rejects(() => badBoot.boot(), KeelError);
+  assert.equal(badBoot.getGen(0)?.committed, false);
+  assert.equal(badBoot.isWorkerAlive(0), false);
+  assert.throws(() => badBoot.runStep(1, { moduleId: "broken", exportName: "f" }, {}), KeelError);
+  const evUnbooted = await badBoot.evolve({
+    proposerCaps: new Set([EVOLVE_CAP]),
+    blueprint: minimalBlueprint(),
+  });
+  assert.equal(evUnbooted.stage, "rejected_stale");
+  await badBoot.shutdown();
+
+  // 7b. Non-cloneable payload in runStep settles cleanly without wedging session or pinning gen
+  const vessel = new Vessel(minimalBlueprint());
+  await vessel.boot();
+  const badPayload = await vessel.runStep(
+    1,
+    { moduleId: "host-mod", exportName: "ping" },
+    { fn: () => "not cloneable" },
+  ).promise;
+  assert.equal(badPayload.ok, false);
+  // Session 1 must immediately accept another step (not wedged!)
+  const nextOk = await vessel.runStep<{ count: number }>(
+    1,
+    { moduleId: "host-mod", exportName: "ping" },
+    {},
+  ).promise;
+  assert.equal(nextOk.ok && nextOk.value.count, 1);
+
+  // 7c. Stale origin invocation: step pinned on Gen 0 tries to propose via `evolve` AFTER Gen 1 commits
+  const heldOnGen0 = vessel.runStep<{ servedByGen: number }>(
+    2,
+    { moduleId: "host-mod", exportName: "slow" },
+    { ms: 180 },
+  );
+  const e1 = await vessel.evolve({
+    proposerCaps: new Set(["cap:state-read", "cap:state-write", EVOLVE_CAP]),
+    blueprint: vessel.getBlueprint(0)!,
+  });
+  assert.equal(e1.stage, "committed");
+  assert.equal(vessel.getActiveGenId(), 1);
+
+  // Even when claiming baseGenId = 1 (or omitting baseGenId), a Gen-0 origin invocation is rejected as stale
+  const staleOrigin = await vessel.evolve({
+    proposerCaps: new Set(["cap:state-read", "cap:state-write", EVOLVE_CAP]),
+    blueprint: vessel.getBlueprint(1)!,
+    baseGenId: 1,
+    originInvokeId: heldOnGen0.step.stepId, // invokeId of held Gen-0 root call
+  });
+  assert.equal(staleOrigin.ok, false);
+  assert.ok(staleOrigin.stage === "rejected_stale" || staleOrigin.stage === "aborted");
+
+  await heldOnGen0.promise;
+  await vessel.shutdown();
+});
+

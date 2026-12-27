@@ -17,10 +17,8 @@ env:
 
 jobs:
   # Job 1: Unbounded LemmaScript + Dafny verification via Midspiral's reusable workflow.
-  # Verifies LemmaScript-files.txt (src/kernel/keel.ts + src/kernel/protocols.ts — 117 VCs)
-  # and enforces additions-only freshness of proofs/src/kernel/*.dfy{.gen}.
   dafny:
-    name: Dafny Proofs (117 VCs)
+    name: Dafny Kernel Proofs (68 VCs)
     uses: midspiral/LemmaScript/.github/workflows/verify.yml@main
     with:
       backend: dafny
@@ -28,13 +26,13 @@ jobs:
       ls-ref: main
       typecheck: false
 
-  # Job 2: Typecheck, axiom check, Quint contract freshness & simulation (+ 8 negative controls),
-  # live MBT (control plane + real Node Worker Threads), e2e, and demo — mirrors `npm run verify`.
-  # Heavyweight checks run on demand via .github/workflows/tlc.yml and .github/workflows/mutate.yml.
-  protocol-and-tests:
-    name: Quint Sim, MBT, E2E & Demo
+  # Job 2: Typecheck, axiom check, Quint contracts + simulation (+ 3 negative controls),
+  # live Worker MBT, core runtime tests, proof-carrying allocator 2x2 suite, and demo.
+  # Exhaustive TLC & mutation checks run on demand via tlc.yml and mutate.yml.
+  verify:
+    name: Quint, MBT, Core, Allocator & Demo
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout theseus-lemmascript
         uses: actions/checkout@v6
@@ -60,6 +58,16 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Setup .NET & Dafny (for proof-carrying allocator tests)
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Dafny
+        uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: '4.11.0'
+
       - name: Build LemmaScript
         working-directory: LemmaScript
         run: npm ci && npm run build
@@ -71,28 +79,32 @@ jobs:
       - name: Install Quint CLI
         run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
 
-      - name: Verify committed Dafny proofs are axiom-free
+      - name: Verify committed Dafny kernel proof is axiom-free
         working-directory: theseus-lemmascript
-        run: '! grep -En "\b(assume|axiom)\b" proofs/src/kernel/keel.dfy proofs/src/kernel/protocols.dfy'
+        run: '! grep -En "\b(assume|axiom)\b" proofs/src/kernel.dfy'
 
       - name: Typecheck
         working-directory: theseus-lemmascript
         run: npm run typecheck
 
-      - name: Emit and verify Quint contracts, simulations, and negative controls
+      - name: Quint contracts, simulation, and negative controls
         working-directory: theseus-lemmascript
         run: |
           npm run verify:quint
-          git diff --exit-code -- src/kernel/keel.contracts.qnt
+          git diff --exit-code -- src/kernel.contracts.qnt
 
-      - name: Live Quint MBT (control plane + real Node Worker Threads)
+      - name: Live Quint MBT (real Node 24 Workers)
         working-directory: theseus-lemmascript
         run: npm run test:mbt
 
-      - name: End-to-end Worker-Thread harness tests
+      - name: Core runtime & security tests
         working-directory: theseus-lemmascript
-        run: npm run test:e2e
+        run: npm run test:core
 
-      - name: Self-evolution demo smoke test
+      - name: Proof-carrying allocator 2x2 suite
+        working-directory: theseus-lemmascript
+        run: npm run test:allocator
+
+      - name: Self-reflective demo smoke test
         working-directory: theseus-lemmascript
         run: npm run demo

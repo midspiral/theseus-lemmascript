@@ -89,4 +89,6 @@ export interface VesselOptions {
   ) => Promise<GateResult>;
   bootTimeoutMs?: number;
   shadowTimeoutMs?: number;
+  /** Automatically reclaim drained generations after evolve/step completion (default true). */
+  autoReclaim?: boolean;
 }

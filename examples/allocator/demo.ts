@@ -14,32 +14,28 @@ import {
 import { createAllocatorPreBootGate, createAllocatorShadowGate } from "./proof-gate.ts";
 
 /**
- * Self-contained demonstration of Theseus Essence:
- *   - No bespoke submission loop, no temp `.ts` files on disk, no core knowledge of proofs.
- *   - Gen 0 is verified by `preBootGate` BEFORE booting.
- *   - A live Worker module proposes inline `lang: "ts"` + `meta.proofDfy` upgrades directly
- *     via `cap.call("evolve", ...)`.
- *   - Demonstrates the full 2x2 matrix (formal proof gate vs. empirical fairness gate),
- *     live session continuity, and unbrickable rollback to Gen 0.
+ * Self-contained demonstration of Theseus Essence — genuinely self-reflective, no LLM required:
+ *   - Gen 0 (`greedy`) is verified by `preBootGate` BEFORE booting.
+ *   - The host sends ordinary allocation workloads (`runAndReflect`) to Session 1.
+ *   - Inside the Worker, the agent inspects its own durable `history` cell, detects starvation
+ *     (`requests[i] > 0 && alloc[i] === 0` while budget >= positive requesters), and autonomously
+ *     calls `cap.call("evolve", ...)` with inline `lang: "ts"` + `meta.proofDfy` until BOTH
+ *     host gates (`preBootGate` formal Dafny + `shadowGate` empirical fairness) admit a replacement.
+ *   - On the next workload turn, the agent runs on the newly committed generation with zero starvation
+ *     and triggers no further evolution; rollback cleanly restores Gen 0 while preserving history.
  */
 
 const AGENT_SOURCE = `
-  export async function runAndRecord(payload, cap) {
-    const alloc = await cap.call("protocol.invoke", {
-      protocolId: "proto:allocator",
-      sessionId: cap.sessionId,
-      payload: { requests: payload.requests, budget: payload.budget },
-    });
-    const history = (await cap.call("cell.get", { sessionId: cap.sessionId, name: "history" })) ?? [];
-    const next = [...history, { genId: cap.genId, requests: payload.requests, budget: payload.budget, alloc }];
-    await cap.call("cell.set", { sessionId: cap.sessionId, name: "history", value: next });
-    return { genId: cap.genId, alloc, historyLen: next.length };
+  function isStarved(requests, budget, alloc) {
+    const pos = requests.filter(r => r > 0).length;
+    if (pos === 0 || budget < pos) return false;
+    return requests.some((r, i) => r > 0 && (alloc[i] ?? 0) === 0);
   }
 
-  export async function proposeCandidate(candidate, cap) {
+  async function buildNextBlueprint(candidate, cap) {
     const bp = await cap.call("blueprint.get");
     const prevIds = new Set(bp.contributions.filter(c => c.protocolId === "proto:allocator").map(c => c.moduleId));
-    const nextBp = {
+    return {
       modules: [
         ...bp.modules.filter(m => !prevIds.has(m.id)),
         {
@@ -59,10 +55,54 @@ const AGENT_SOURCE = `
           owner: candidate.id,
           priority: 100,
           moduleId: candidate.id,
-          exportName: "allocate",
+          exportName: candidate.exportName ?? "allocate",
         },
       ],
     };
+  }
+
+  /** Ordinary workload turn: run allocator, record in durable history, reflect on starvation, and self-evolve if needed. */
+  export async function runAndReflect(payload, cap) {
+    const alloc = await cap.call("protocol.invoke", {
+      protocolId: "proto:allocator",
+      sessionId: cap.sessionId,
+      payload: { requests: payload.requests, budget: payload.budget },
+    });
+    const history = (await cap.call("cell.get", { sessionId: cap.sessionId, name: "history" })) ?? [];
+    const nextHistory = [...history, { genId: cap.genId, requests: payload.requests, budget: payload.budget, alloc }];
+    await cap.call("cell.set", { sessionId: cap.sessionId, name: "history", value: nextHistory });
+
+    const starved = isStarved(payload.requests, payload.budget, alloc);
+    const evolutionAttempts = [];
+
+    if (starved && !cap.shadow) {
+      const candidates = (await cap.call("cell.get", { sessionId: cap.sessionId, name: "candidates" })) ?? [];
+      for (const cand of candidates) {
+        const nextBp = await buildNextBlueprint(cand, cap);
+        const outcome = await cap.call("evolve", { blueprint: nextBp });
+        evolutionAttempts.push({
+          candidateId: cand.id,
+          stage: outcome.stage,
+          ok: outcome.ok,
+          genId: outcome.genId,
+          reason: outcome.reason ? String(outcome.reason).split("\\n")[0] : undefined,
+        });
+        if (outcome.ok) break;
+      }
+    }
+
+    return {
+      genId: cap.genId,
+      alloc,
+      historyLen: nextHistory.length,
+      starvedDetected: starved,
+      evolutionAttempts,
+    };
+  }
+
+  /** Direct single-candidate proposal helper (used by targeted negative-control tests). */
+  export async function proposeCandidate(candidate, cap) {
+    const nextBp = await buildNextBlueprint(candidate, cap);
     return await cap.call("evolve", { blueprint: nextBp });
   }
 `;
@@ -89,8 +129,16 @@ export function buildAllocatorBlueprint(cand: AllocatorCandidate): Blueprint {
   };
 }
 
+interface ReflectResult {
+  genId: number;
+  alloc: number[];
+  historyLen: number;
+  starvedDetected: boolean;
+  evolutionAttempts: Array<{ candidateId: string; stage: string; ok: boolean; genId?: number; reason?: string }>;
+}
+
 async function main() {
-  console.log("=== Theseus Essence — Proof-Carrying Reflection Demo ===\n");
+  console.log("=== Theseus Essence — Self-Reflective Proof-Carrying Allocator Demo ===\n");
   const vessel = new Vessel(buildAllocatorBlueprint(GEN0_GREEDY), {
     preBootGate: createAllocatorPreBootGate(),
     shadowGate: createAllocatorShadowGate(),
@@ -99,35 +147,62 @@ async function main() {
   await vessel.boot();
   console.log("Gen 0 (greedy) verified via preBootGate and booted live on Node 24 Worker.");
 
-  const s0 = await vessel.runStep(1, { moduleId: "agent", exportName: "runAndRecord" }, { requests: [10, 10, 10], budget: 12 }).promise;
-  console.log("Live Session 1 on Gen 0:", s0.ok ? s0.value : s0.error);
+  // Seed the Worker's candidate repertoire in Session 1 durable state; the host will only send workloads!
+  vessel.writeCell(1, "candidates", [
+    ALL_ZEROS,
+    HYBRID_NON_MONOTONIC,
+    AXIOM_SMUGGLER,
+    BROKEN_HELPER_LEMMA,
+    WINNING_LLM_EQUAL_SHARE,
+  ]);
 
-  const trials: Array<[string, AllocatorCandidate]> = [
-    ["All-zeros (Pass Formal / Fail Empirical)", ALL_ZEROS],
-    ["Hybrid < 6 (Fail Formal before boot / would Pass Empirical)", HYBRID_NON_MONOTONIC],
-    ["Axiom smuggler (`assume false`)", AXIOM_SMUGGLER],
-    ["Unreferenced broken helper (`--verify-included-files`)", BROKEN_HELPER_LEMMA],
-    ["LLM-authored equal-share-v3 (Pass Formal / Pass Empirical)", WINNING_LLM_EQUAL_SHARE],
-  ];
-
-  for (const [label, cand] of trials) {
-    const out = await vessel.runStep(1, { moduleId: "agent", exportName: "proposeCandidate" }, cand).promise;
-    const ev = out.ok ? (out.value as { ok: boolean; stage: string; genId?: number; reason?: string }) : null;
-    console.log(`\n- ${label}:`);
-    console.log(`  stage=${ev?.stage ?? "err"} ok=${ev?.ok ?? false} activeGen=${vessel.getActiveGenId()}`);
-    if (ev?.reason) console.log(`  reason=${ev.reason.split("\n")[0]}`);
+  // Turn 1: Ordinary workload triggers starvation on Gen 0 -> Worker detects starvation in its own
+  // history and autonomously proposes replacements through `cap.call("evolve", ...)`!
+  const turn1 = await vessel.runStep<ReflectResult>(
+    1,
+    { moduleId: "agent", exportName: "runAndReflect" },
+    { requests: [10, 10, 10], budget: 12 },
+  ).promise;
+  if (!turn1.ok) throw new Error(turn1.error);
+  console.log(
+    `\nTurn 1 (pinned to Gen ${turn1.value.genId}): alloc=${JSON.stringify(turn1.value.alloc)} starvedDetected=${turn1.value.starvedDetected}`,
+  );
+  for (const att of turn1.value.evolutionAttempts) {
+    console.log(`  - Worker self-proposed ${att.candidateId}: stage=${att.stage} ok=${att.ok}${att.genId !== undefined ? ` gen=${att.genId}` : ""}`);
+    if (att.reason) console.log(`    reason: ${att.reason}`);
   }
 
-  const active = vessel.getActiveGenId();
-  const s1 = await vessel.runStep(1, { moduleId: "agent", exportName: "runAndRecord" }, { requests: [10, 10, 10], budget: 12 }).promise;
-  const nuance = await vessel.runStep(1, { moduleId: "agent", exportName: "runAndRecord" }, { requests: [1, 1, 10], budget: 12 }).promise;
-  console.log(`\nLive Session 1 on committed Gen ${active} ([10,10,10], 12):`, s1.ok ? s1.value : s1.error);
-  console.log("Pedagogical nuance ([1,1,10], 12 -> wastes 6 units):", nuance.ok ? nuance.value : nuance.error);
+  // Turn 2: Same workload now runs on the newly committed generation -> zero starvation, zero evolution!
+  const turn2 = await vessel.runStep<ReflectResult>(
+    1,
+    { moduleId: "agent", exportName: "runAndReflect" },
+    { requests: [10, 10, 10], budget: 12 },
+  ).promise;
+  if (!turn2.ok) throw new Error(turn2.error);
+  console.log(
+    `\nTurn 2 (active Gen ${turn2.value.genId}): alloc=${JSON.stringify(turn2.value.alloc)} starvedDetected=${turn2.value.starvedDetected} evolutionAttempts=${turn2.value.evolutionAttempts.length}`,
+  );
 
+  // Pedagogical nuance: [1, 1, 10], 12 -> [1, 1, 4] (satisfies all 3 proved obligations, wastes 6 units)
+  const nuance = await vessel.runStep<ReflectResult>(
+    1,
+    { moduleId: "agent", exportName: "runAndReflect" },
+    { requests: [1, 1, 10], budget: 12 },
+  ).promise;
+  if (nuance.ok) {
+    console.log(`Pedagogical nuance ([1,1,10], 12 -> wastes 6 units): alloc=${JSON.stringify(nuance.value.alloc)}`);
+  }
+
+  // Unbrickable rollback to Gen 0 preserves durable Session 1 history
   vessel.rollback(0);
-  const rb = await vessel.runStep(1, { moduleId: "agent", exportName: "runAndRecord" }, { requests: [10, 10, 10], budget: 12 }).promise;
-  console.log("After rollback to Gen 0 ([10,10,10], 12):", rb.ok ? rb.value : rb.error);
-  console.log("Durable Session 1 history entries preserved across swap + rollback:", (vessel.readCell<unknown[]>(1, "history") ?? []).length);
+  const rb = await vessel.runStep<ReflectResult>(
+    1,
+    { moduleId: "agent", exportName: "runAndReflect" },
+    { requests: [10, 10, 10], budget: 12 },
+  ).promise;
+  if (rb.ok) {
+    console.log(`After rollback to Gen ${rb.value.genId} ([10,10,10], 12): alloc=${JSON.stringify(rb.value.alloc)} historyLen=${rb.value.historyLen}`);
+  }
 
   await vessel.shutdown();
 }

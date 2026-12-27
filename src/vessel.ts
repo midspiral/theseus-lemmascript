@@ -123,6 +123,7 @@ export class Vessel {
   private readonly shadowGate?: VesselOptions["shadowGate"];
   private readonly bootTimeoutMs: number;
   private readonly shadowTimeoutMs: number;
+  private readonly autoReclaim: boolean;
   private readonly logPath?: string;
 
   constructor(bootstrap: Blueprint, options: VesselOptions = {}) {
@@ -130,6 +131,7 @@ export class Vessel {
     this.shadowGate = options.shadowGate;
     this.bootTimeoutMs = options.bootTimeoutMs ?? 5000;
     this.shadowTimeoutMs = options.shadowTimeoutMs ?? 2000;
+    this.autoReclaim = options.autoReclaim ?? true;
     this.logPath = options.logPath;
 
     if (this.logPath && existsSync(this.logPath)) {
@@ -150,7 +152,7 @@ export class Vessel {
       capsSafe: true,
       preBootPassed: false,
       shadowPassed: true,
-      committed: true,
+      committed: false,
       reclaiming: false,
       terminated: false,
     });
@@ -216,6 +218,9 @@ export class Vessel {
     if (this.isShutDown) throw new KeelError("Vessel is shut down");
     const bp0 = this.blueprints.get(0)!;
     const gen0 = this.gens.get(0)!;
+    if (gen0.committed || this.isWorkerAlive(0)) {
+      throw new KeelError("Vessel already booted");
+    }
 
     if (this.preBootGate) {
       let raced: { aborted: true } | { aborted: false; value: { ok: boolean; error?: string } };
@@ -245,7 +250,11 @@ export class Vessel {
       await this.terminateWorker(0);
       throw new KeelError("Vessel shut down during Gen 0 boot");
     }
-    if (!res.ok) throw new KeelError(`Gen 0 boot failed: ${res.error}`);
+    if (!res.ok) {
+      await this.terminateWorker(0);
+      throw new KeelError(`Gen 0 boot failed: ${res.error}`);
+    }
+    gen0.committed = true;
   }
 
   // --- Two-Gate Verified Self-Modification ---
@@ -268,7 +277,27 @@ export class Vessel {
 
     if (originDead()) return { ok: false, stage: "aborted", reason: "Origin aborted before staging" };
 
-    const baseGenId = params.baseGenId ?? this.activeGenId;
+    const activeGen = this.gens.get(this.activeGenId);
+    if (!activeGen || !activeGen.committed) {
+      return { ok: false, stage: "rejected_stale", reason: "Active generation is not booted/committed" };
+    }
+
+    const originInv =
+      originInvokeId >= 0 ? this.invs.find(i => i.invokeId === originInvokeId) : undefined;
+    if (
+      originInvokeId >= 0 &&
+      originInv &&
+      params.baseGenId !== undefined &&
+      params.baseGenId !== originInv.genId
+    ) {
+      return {
+        ok: false,
+        stage: "rejected_stale",
+        reason: `Stale origin: invocation ${originInvokeId} belongs to gen ${originInv.genId}, not baseGenId ${params.baseGenId}`,
+      };
+    }
+
+    const baseGenId = params.baseGenId ?? (originInv ? originInv.genId : this.activeGenId);
     if (baseGenId !== this.activeGenId) {
       return { ok: false, stage: "rejected_stale", reason: `Stale baseGenId ${baseGenId} !== active ${this.activeGenId}` };
     }
@@ -403,7 +432,7 @@ export class Vessel {
       };
     }
 
-    await this.reclaimEligible();
+    if (this.autoReclaim) await this.reclaimEligible();
     return { ok: true, genId: candId, stage: "committed" };
   }
 
@@ -440,7 +469,7 @@ export class Vessel {
     const promise = handle.promise.finally(() => {
       this.steps = this.steps.filter(s => s.stepId !== step.stepId);
       this.fenceStep(step.stepId);
-      void this.reclaimEligible();
+      if (this.autoReclaim) void this.reclaimEligible();
     });
 
     return {
@@ -487,16 +516,25 @@ export class Vessel {
     this.rollbackGenId = nextRollbackAnchor(target, parentUsable);
   }
 
+  async reclaimGeneration(genId: number): Promise<boolean> {
+    const g = this.gens.get(genId);
+    if (!g || !canBeginReclaim(g, this.activeGenId, this.rollbackGenId, this.swap, this.steps)) {
+      return false;
+    }
+    g.reclaiming = true;
+    await this.terminateWorker(g.genId);
+    if (canFinishReclaim(g)) {
+      g.terminated = true;
+      return true;
+    }
+    return false;
+  }
+
   async reclaimEligible(): Promise<number[]> {
     const reclaimed: number[] = [];
     for (const g of this.gens.values()) {
-      if (canBeginReclaim(g, this.activeGenId, this.rollbackGenId, this.swap, this.steps)) {
-        g.reclaiming = true;
-        await this.terminateWorker(g.genId);
-        if (canFinishReclaim(g)) {
-          g.terminated = true;
-          reclaimed.push(g.genId);
-        }
+      if (await this.reclaimGeneration(g.genId)) {
+        reclaimed.push(g.genId);
       }
     }
     return reclaimed;
@@ -644,15 +682,22 @@ export class Vessel {
       }, opts.timeoutMs);
     }
 
-    slot.worker.postMessage({
-      type: "invoke",
-      invokeId,
-      moduleId: opts.moduleId,
-      exportName: opts.exportName,
-      payload: opts.payload,
-      sessionId: opts.sessionId,
-      shadow: opts.shadow,
-    });
+    try {
+      slot.worker.postMessage({
+        type: "invoke",
+        invokeId,
+        moduleId: opts.moduleId,
+        exportName: opts.exportName,
+        payload: opts.payload,
+        sessionId: opts.sessionId,
+        shadow: opts.shadow,
+      });
+    } catch (err) {
+      this.settleCall(call, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
 
     return {
       invokeId,
