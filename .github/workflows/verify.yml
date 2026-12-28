@@ -124,6 +124,10 @@ jobs:
         working-directory: theseus-lemmascript
         run: npm run test:open-reflection
 
+      - name: Observational reflection suite
+        working-directory: theseus-lemmascript
+        run: npm run test:observational
+
       - name: Self-reflective demo smoke test
         working-directory: theseus-lemmascript
         run: npm run demo

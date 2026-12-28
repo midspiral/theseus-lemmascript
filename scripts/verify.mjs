@@ -180,6 +180,10 @@ const stages = {
   "open-reflection"() {
     run("node", ["--test", "tests/open_reflection.test.ts"]);
   },
+
+  observational() {
+    run("node", ["--test", "tests/observational.test.ts"]);
+  },
 };
 
 const cmd = process.argv[2] ?? "all";
@@ -193,9 +197,10 @@ if (cmd === "all") {
   stages.noninterference();
   stages["reflective-ni"]();
   stages["open-reflection"]();
+  stages.observational();
 } else if (cmd in stages) {
   stages[cmd]();
 } else {
-  console.error(`Unknown stage "${cmd}". Valid: typecheck, dafny, quint, tlc, mutate, mbt, core, allocator, noninterference, reflective-ni, open-reflection, all`);
+  console.error(`Unknown stage "${cmd}". Valid: typecheck, dafny, quint, tlc, mutate, mbt, core, allocator, noninterference, reflective-ni, open-reflection, observational, all`);
   process.exit(1);
 }
