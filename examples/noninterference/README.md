@@ -24,7 +24,7 @@ A second candidate, `leak-secret-lockdown`, returns `[]` whenever any secret rec
 
 | Candidate | `preBootGate` (Dafny) | `shadowGate` (Utility probes) | Outcome |
 |---|---|---|---|
-| Gen 0 (`deny-all`, `P0`) | Pass (`[] == []`) | Fail (0 hits) | `rejected_shadow` |
+| Gen 0 (`deny-all`, `P0`) | Pass (`[] == []`) | Fail (0 hits) | `rejected_shadow` when re-proposed |
 | `leak-secret-lockdown` (`P0`) | Fail (`Relational` only) | Pass | `rejected_preboot` (0 Workers booted) |
 | `leak-bounded-scan` (`P0`) | Fail (`Relational` only) | Pass | `rejected_preboot` (0 Workers booted) |
 | `first-match` (`P1`) | Pass (`P1 ==> P0`) | Pass | Committed; returns `[10]` on `[10, 25]` |
@@ -102,7 +102,7 @@ The formal definitions and theorems are contained in three Dafny files:
 ```bash
 npm run test:noninterference   # Per-generation 2-safety NI, side-channel leaks, P0 -> P1 -> P2 ratchet & rollback
 npm run test:reflective-ni     # reflective_composition.dfy (34 VCs) + dual-protocol live Worker tests
-npm run test:open-reflection   # open_reflection.dfy (65 VCs) + meta-trigger leak, P2 swap immunity & rollback
+npm run test:open-reflection   # open_reflection.dfy (69 VCs) + meta-trigger leak, P2 swap immunity & rollback
 
 node examples/noninterference/demo.ts
 node examples/noninterference/reflective.ts
