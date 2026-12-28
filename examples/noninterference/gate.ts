@@ -114,8 +114,15 @@ function wrapSpec(name: "PrevSpec" | "NextSpec", body: string): string {
   return `include "root.dfy"\n\nmodule ${name} {\n  import opened RootObligation\n\n${body.trim()}\n}\n`;
 }
 
-export function verifyQueryCandidate(
-  input: { prevSpecDfy: string; nextSpecDfy: string; sourceTs: string; proofDfy: string },
+export function verifySpecRatchetCandidate(
+  input: {
+    prevSpecDfy: string;
+    nextSpecDfy: string;
+    sourceTs: string;
+    proofDfy: string;
+    harnessDfy?: string;
+    tempPrefix?: string;
+  },
   options: { timeoutMs?: number; verificationTimeLimitSec?: number } = {},
 ): GateResult & { stage?: string; durationMs: number } {
   const start = Date.now();
@@ -133,7 +140,7 @@ export function verifyQueryCandidate(
     if (!res.ok) return { ok: false, stage, error: res.error, durationMs: Date.now() - start };
   }
 
-  const dir = mkdtempSync(join(tmpdir(), "theseus-ni-"));
+  const dir = mkdtempSync(join(tmpdir(), input.tempPrefix ?? "theseus-ni-"));
   try {
     const tsPath = join(dir, "candidate.ts");
     const genPath = join(dir, "candidate.dfy.gen");
@@ -157,7 +164,7 @@ export function verifyQueryCandidate(
     }
 
     copyFileSync(ROOT_DFY, join(dir, "root.dfy"));
-    copyFileSync(HARNESS_DFY, harnessPath);
+    copyFileSync(input.harnessDfy ?? HARNESS_DFY, harnessPath);
     writeFileSync(join(dir, "prev_spec.dfy"), wrapSpec("PrevSpec", input.prevSpecDfy), "utf8");
     writeFileSync(join(dir, "next_spec.dfy"), wrapSpec("NextSpec", input.nextSpecDfy), "utf8");
 
@@ -174,6 +181,13 @@ export function verifyQueryCandidate(
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+export function verifyQueryCandidate(
+  input: { prevSpecDfy: string; nextSpecDfy: string; sourceTs: string; proofDfy: string },
+  options: { timeoutMs?: number; verificationTimeLimitSec?: number } = {},
+): GateResult & { stage?: string; durationMs: number } {
+  return verifySpecRatchetCandidate(input, options);
 }
 
 export function getActiveSpecMeta(vessel: Vessel, genId = vessel.getActiveGenId()): { specName: string; specDfy: string } {

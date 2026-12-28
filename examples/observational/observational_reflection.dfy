@@ -20,8 +20,8 @@ include "../noninterference/root.dfy"
 //        Parameterized by ANY `obsEq`, once the monotone ratchet reaches a
 //        `SpecImpliesObsNI(anchor, obsEq)` spec, trace NI under `obsEq` holds
 //        even under untrusted triggers, meta-strategies, and veto gates; and
-//        when `obsEq` is exact equality (`ObsCostEq`), any stronger realizable
-//        spec is extensionally identical (`SpecEq`).
+//        for any transitive `obsEq`, every realizable strengthening preserves
+//        the set of observable outcomes modulo `obsEq` (`SpecObsEq`).
 //   3. Theorem_ValueP2FailsCostNI:
 //        An unpadded `P2`-compliant linear scan (`cost == |tags|`) satisfies
 //        `ObsValueEq` NI, yet violates per-generation `ObsCostEq` NI.
@@ -182,16 +182,22 @@ module ObservationalReflection {
     forall s: QueryStep, r: CostOutcome :: ValidStep(s) ==> (sp1(s, r) <==> sp2(s, r))
   }
 
-  ghost predicate AdmitsOut(sp: CostSpec, s: QueryStep, out: seq<int>)
-    requires ValidSpec(sp) && ValidStep(s)
-  {
-    exists c: int :: sp(s, CostOutcome(out, c))
+  ghost predicate ObsTransitive(obsEq: ObsEq) {
+    forall a: CostOutcome, b: CostOutcome, c: CostOutcome ::
+      obsEq(a, b) && obsEq(b, c) ==> obsEq(a, c)
   }
 
-  ghost predicate SpecValueEq(sp1: CostSpec, sp2: CostSpec)
+  ghost predicate AdmitsObsEquiv(sp: CostSpec, obsEq: ObsEq, s: QueryStep, r: CostOutcome)
+    requires ValidSpec(sp) && ValidStep(s)
+  {
+    exists r': CostOutcome :: sp(s, r') && obsEq(r, r')
+  }
+
+  ghost predicate SpecObsEq(sp1: CostSpec, sp2: CostSpec, obsEq: ObsEq)
     requires ValidSpec(sp1) && ValidSpec(sp2)
   {
-    forall s: QueryStep, out: seq<int> :: ValidStep(s) ==> (AdmitsOut(sp1, s, out) <==> AdmitsOut(sp2, s, out))
+    forall s: QueryStep, r: CostOutcome :: ValidStep(s) ==>
+      (AdmitsObsEquiv(sp1, obsEq, s, r) <==> AdmitsObsEquiv(sp2, obsEq, s, r))
   }
 
   ghost predicate PolicySatisfies(p: CostPolicy, sp: CostSpec)
@@ -345,20 +351,23 @@ module ObservationalReflection {
     }
   }
 
-  lemma Theorem_ExactObsMaximality(anchor: CostSpec, stronger: CostSpec, p: CostPolicy)
-    requires ValidSpec(anchor) && SpecImpliesObsNI(anchor, ObsCostEq())
+  lemma Theorem_ObsMaximality(obsEq: ObsEq, anchor: CostSpec, stronger: CostSpec, p: CostPolicy)
+    requires ObsTransitive(obsEq)
+    requires ValidSpec(anchor) && SpecImpliesObsNI(anchor, obsEq)
     requires ValidSpec(stronger) && SpecStrengthens(stronger, anchor)
     requires ValidPolicy(p) && PolicySatisfies(p, stronger)
-    ensures SpecEq(stronger, anchor)
+    ensures SpecObsEq(stronger, anchor, obsEq)
   {
     forall s: QueryStep, r: CostOutcome | ValidStep(s)
-      ensures stronger(s, r) <==> anchor(s, r)
+      ensures AdmitsObsEquiv(stronger, obsEq, s, r) <==> AdmitsObsEquiv(anchor, obsEq, s, r)
     {
-      if anchor(s, r) {
+      if AdmitsObsEquiv(anchor, obsEq, s, r) {
+        var r' :| anchor(s, r') && obsEq(r, r');
         assert stronger(s, p(s));
         assert anchor(s, p(s));
         assert StepLowEq(s, s);
-        assert r == p(s);
+        assert obsEq(r', p(s));
+        assert obsEq(r, p(s));
       }
     }
   }
@@ -477,6 +486,8 @@ module ObservationalReflection {
       PolicySatisfies(st0.policy, SpecP2Value()) &&
       PolicyObsNI(st0.policy, ObsCostEq()) &&
       ValidMetaStrategy(meta) && ValidPolicyGate(pg) && ValidStrategyGate(sg) &&
+      // Meta-strategy keeps the initial strategy fixed across the entire trace:
+      (forall s: QueryStep, r: CostOutcome :: ValidStep(s) ==> meta(s, r).KeepStrategy?) &&
       // Every proposed policy is ALSO individually ObsCostEq-NI and satisfies SpecP2Value()!
       (forall s: QueryStep, r: CostOutcome :: ValidStep(s) && st0.strategy(s, r).ProposePolicy? ==>
         PolicyObsNI(st0.strategy(s, r).policy, ObsCostEq()) &&
@@ -526,12 +537,12 @@ module ObservationalReflection {
   // Theorem 5: Enrichment Breaks P2 Maximality; P3_FixedCost8 Restores Immunity & Maximality
   // -------------------------------------------------------------------------
   lemma Theorem_EnrichmentBreaksMaximalityAndP3RestoresIt()
-    // (a) Under ObsValueEq: SpecP2Value is value-immune and value-maximal
+    // (a) Under ObsValueEq: SpecP2Value is value-immune and maximal modulo ObsValueEq
     ensures ValidSpec(SpecP2Value()) && SpecImpliesObsNI(SpecP2Value(), ObsValueEq())
     ensures forall stronger: CostSpec, p: CostPolicy ::
       ValidSpec(stronger) && SpecStrengthens(stronger, SpecP2Value()) &&
       ValidPolicy(p) && PolicySatisfies(p, stronger) ==>
-        SpecValueEq(stronger, SpecP2Value())
+        SpecObsEq(stronger, SpecP2Value(), ObsValueEq())
     // (b) Under ObsCostEq: SpecP2Value is NEITHER cost-NI NOR maximal (P3_FixedCost8 strictly strengthens it!)
     ensures !SpecImpliesObsNI(SpecP2Value(), ObsCostEq())
     ensures ValidSpec(SpecP3FixedCost8()) && SpecStrengthens(SpecP3FixedCost8(), SpecP2Value())
@@ -542,7 +553,7 @@ module ObservationalReflection {
     ensures forall stronger: CostSpec, p: CostPolicy ::
       ValidSpec(stronger) && SpecStrengthens(stronger, SpecP3FixedCost8()) &&
       ValidPolicy(p) && PolicySatisfies(p, stronger) ==>
-        SpecEq(stronger, SpecP3FixedCost8())
+        SpecObsEq(stronger, SpecP3FixedCost8(), ObsCostEq()) && SpecEq(stronger, SpecP3FixedCost8())
   {
     var p2 := SpecP2Value();
     var p3 := SpecP3FixedCost8();
@@ -556,18 +567,9 @@ module ObservationalReflection {
 
     forall stronger: CostSpec, p: CostPolicy
       | ValidSpec(stronger) && SpecStrengthens(stronger, p2) && ValidPolicy(p) && PolicySatisfies(p, stronger)
-      ensures SpecValueEq(stronger, p2)
+      ensures SpecObsEq(stronger, p2, ObsValueEq())
     {
-      forall s: QueryStep, out: seq<int> | ValidStep(s)
-        ensures AdmitsOut(stronger, s, out) <==> AdmitsOut(p2, s, out)
-      {
-        if AdmitsOut(p2, s, out) {
-          assert stronger(s, p(s));
-          assert p2(s, p(s));
-          assert p(s).out == out;
-          assert stronger(s, CostOutcome(out, p(s).cost));
-        }
-      }
+      Theorem_ObsMaximality(ObsValueEq(), p2, stronger, p);
     }
 
     var s := QueryStep([1], [false], [10], 1, 5);
@@ -586,9 +588,18 @@ module ObservationalReflection {
 
     forall stronger: CostSpec, p: CostPolicy
       | ValidSpec(stronger) && SpecStrengthens(stronger, p3) && ValidPolicy(p) && PolicySatisfies(p, stronger)
-      ensures SpecEq(stronger, p3)
+      ensures SpecObsEq(stronger, p3, ObsCostEq()) && SpecEq(stronger, p3)
     {
-      Theorem_ExactObsMaximality(p3, stronger, p);
+      Theorem_ObsMaximality(ObsCostEq(), p3, stronger, p);
+      forall st: QueryStep, r: CostOutcome | ValidStep(st)
+        ensures stronger(st, r) <==> p3(st, r)
+      {
+        if p3(st, r) {
+          assert ObsCostEq()(r, r);
+          assert AdmitsObsEquiv(p3, ObsCostEq(), st, r);
+          assert AdmitsObsEquiv(stronger, ObsCostEq(), st, r);
+        }
+      }
     }
   }
 }
