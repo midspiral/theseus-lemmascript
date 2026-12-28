@@ -104,21 +104,19 @@ The punchline happens between **`P1` and `P2`**, where **`water-fill` has byte-i
 | *Identical* `water-fill` back under `P1` | **Rejected** (`preBootGate`, 0 Workers booted) | Downgrade: `P1` does not imply active `P2` |
 | Host `rollback()` to `P1`, then resubmit `P1` | **Accepted** | Only the host operator can step back to an earlier spec (still anchored to Root `P0`) |
 
-*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. See Section 4 below for live LLM trials where the model discovers and formalizes the missing specifications itself.)*
+*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. See Section 5 below for live LLM trials where the model discovers and formalizes the missing specifications itself.)*
 
 ---
 
-## 4. Secondary Example: Reflective Non-Interference & Ratchet Immunity
+## 4. Secondary Example: Non-Interference and Reflective Non-Interference
 
-> *Verifying every program a system may become does not suffice to verify the process of becoming.*
+Running on untouched `src/`, [`examples/noninterference/`](./examples/noninterference/README.md) applies Theseus to 2-safety non-interference for a record-query policy (`proto:query-policy`) and self-modification trigger (`proto:reflection-policy`):
 
-To test both domain independence (zero edits to `src/`) and a property intrinsic to reflection itself, [`examples/noninterference/`](./examples/noninterference/README.md) hosts a record-query policy (`proto:query-policy`) and self-modification trigger (`proto:reflection-policy`) governed by 2-safety Non-Interference:
+- **Per-generation 2-safety NI and ratcheting (`P0 -> P1 -> P2`):** Two relational leaks (`leak-secret-lockdown`, `leak-bounded-scan`) pass all empirical utility probes and their pointwise proofs, yet fail `RootObligation.Relational` at `preBootGate` before any Worker boots. Confidentiality stays fixed at `P0` while utility ratchets from `P0` to `P2`.
+- **Trace-level reflective NI ([`reflective_composition.dfy`](./examples/noninterference/reflective_composition.dfy), 34 verified, 0 errors):** Proves that per-generation policy NI, trigger NI, and low-observable admission gates suffice for trace non-interference over a fixed catalog, and gives counterexamples showing neither trigger NI nor low-observable gates can be dropped in general (even a veto-only gate can transmit a transient secret via *when* evolution is deferred).
+- **Open-ended reflection and specification latitude ([`open_reflection.dfy`](./examples/noninterference/open_reflection.dfy), 65 verified, 0 errors):** Generalizes to arbitrary synthesized `(policy, spec, strategy)` states under extensional equivalence, demonstrates a second-order leak across individually verified triggers, and proves that a deterministic NI specification (`P2`) eliminates output-level evolution channels while still allowing live swaps between structurally distinct implementations (`policy-complete-p2` ↔ `policy-complete-accum-p2`). Host `rollback()` to `P1` restores latitude and re-opens the channel.
 
-- **Per-generation 2-safety NI & ratcheting (`P0 -> P1 -> P2`):** Two subtle side-channel leaks (`leak-secret-lockdown`, `leak-bounded-scan`) pass every empirical probe and pointwise check, yet are blocked at `preBootGate` before any Worker boots; confidentiality stays anchored to `P0` while utility ratchets `P0 -> P1 -> P2`.
-- **Non-Interference of reflection ([`reflective_composition.dfy`](./examples/noninterference/reflective_composition.dfy), 34 verified, 0 errors):** Proves that per-generation Policy NI + Trigger NI + Low-Observable Admission Gate suffice for trace-level NI, and gives constructive counterexamples showing neither Trigger NI nor low-observable gates can be dropped in general — even a veto-only admission gate can remember a transient secret through *when* evolution was deferred (`[10]` vs `[]` on identical step-2 input).
-- **Open-ended reflection & Ratchet Immunity ([`open_reflection.dfy`](./examples/noninterference/open_reflection.dfy), 65 verified, 0 errors):** Generalizes beyond a fixed catalog/trigger/spec to arbitrary synthesized `(policy, spec, strategy)` states, exhibits a second-order meta-trigger leak across individually verified triggers, and proves that ratcheting to a deterministic NI spec (`P2`) permanently closes the evolution channel on pure query outputs while still allowing live swaps between distinct implementations (`policy-complete-p2` ↔ `policy-complete-accum-p2`). Host `rollback()` back to `P1` restores latitude and re-opens the channel.
-
-See [`examples/noninterference/README.md`](./examples/noninterference/README.md) for a self-contained conceptual reading and 10-minute code fast path.
+See [`examples/noninterference/README.md`](./examples/noninterference/README.md) for the model, counterexample tables, and reading guide.
 
 ---
 
