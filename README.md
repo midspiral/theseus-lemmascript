@@ -2,7 +2,7 @@
 
 > **A laboratory for reasonable reflection, exploring how a live system can modify its own behavior while preserving mechanically checked invariants, and what additional evidence should govern the admission and reversal of modifications.**
 
-Theseus is a small, verified microkernel for live self-modification built with [LemmaScript](https://github.com/midspiral/LemmaScript) (Dafny), [lemmascript-quint](https://github.com/midspiral/lemmascript-quint) (Quint / TLC), and Node.js 24 Worker Threads.
+Theseus is a small, verified microkernel for live self-modification built with [LemmaScript](https://github.com/midspiral/LemmaScript) (Dafny), [lemmascript-quint](https://github.com/midspiral/lemmascript-quint) (Quint / TLC), and Node.js 24 Worker Threads. For a plain-English overview of the whole repository before diving into code, start with [`STORY.md`](./STORY.md).
 
 Its architecture stands on five concepts — independent of LLMs or any specific agent loop:
 
@@ -171,4 +171,4 @@ Running the exact verified TypeScript in Node 24 eliminates manual JS↔Dafny po
 - **Verification and audit tooling:** Dafny, Z3, Quint, TLC, and the application-level static purity/axiom audit in [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts).
 - **Runtime and host control plane:** Node 24 Worker Thread isolation and [`src/vessel.ts`](./src/vessel.ts).
 
-See [`TUTORIAL.md`](./TUTORIAL.md) for a step-by-step code walkthrough and four concrete execution traces.
+See [`STORY.md`](./STORY.md) for the conceptual overview and [`TUTORIAL.md`](./TUTORIAL.md) for a step-by-step code walkthrough and four concrete execution traces.
