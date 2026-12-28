@@ -1,6 +1,6 @@
 # Theseus Tutorial: Code Walkthrough & Execution Traces
 
-This walkthrough covers the entire codebase in reading order — four source files (`src/`), one formal proof, one contract-linked transition model, and one self-reflective proof-carrying application (`examples/allocator/`).
+This walkthrough covers the entire codebase in reading order — four source files (`src/`), one formal kernel proof, one contract-linked transition model, and two self-reflective proof-carrying applications (`examples/allocator/` and `examples/noninterference/`).
 
 ---
 
@@ -24,10 +24,18 @@ examples/allocator/
   proof-gate.ts        Application preBootGate (LemmaScript + Dafny) & shadowGate (fairness)
   candidates.ts        Specs (P0/P1/P2), 2x2 controls, equal-share-v3, and byte-identical P1/P2 water-fill
   demo.ts              Deterministic demo: P0 code evolution, P0->P1->P2 spec ratcheting, anti-downgrade & rollback
+examples/noninterference/
+  root.dfy             Immutable 2-safety Non-Interference root (PublicTags/PublicValues/LowEq)
+  harness.dfy          Immutable ratchet harness for proto:query-policy (P0 -> P1 -> P2)
+  trigger_harness.dfy  Immutable Trigger NI harness for proto:reflection-policy (decideNextPolicy)
+  reflective_composition.dfy  Dafny proof (34 VCs): Trace NI composition + trigger & veto-gate counterexamples
+  open_reflection.dfy  Dafny proof (65 VCs): open-ended composition, meta-trigger leak & Ratchet Immunity
+  gate.ts / candidates.ts / triggers.ts / demo.ts / reflective.ts / open_reflection.ts
 tests/
   core.test.ts         9 core runtime, concurrency & security tests
   kernel_mbt.test.ts   Live Quint MBT conformance (40 traces, 991 steps on real Workers)
   allocator.test.ts    End-to-end 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
+  noninterference.test.ts / reflective_noninterference.test.ts / open_reflection.test.ts
 experiments/llm-ratchet/  (optional — not required by `npm run verify` or `npm run demo`)
   README.md            Summary of 4 recorded live LLM specification-discovery trials (P0 -> P1_LLM -> P2_LLM)
   live-ratchet.ts      OpenAI /v1/responses live discovery runner against untouched examples/allocator/ gates
@@ -36,7 +44,7 @@ experiments/llm-ratchet/  (optional — not required by `npm run verify` or `npm
 
 ---
 
-## 2. Three Execution Traces
+## 2. Four Execution Traces
 
 ### Trace A — Implementation & Specification Reflection (`examples/allocator/demo.ts`)
 
@@ -67,6 +75,12 @@ experiments/llm-ratchet/  (optional — not required by `npm run verify` or `npm
 4. When a third generation commits (`active = 3, rollback = 2`), Gen 1 becomes eligible: `reclaimGeneration(1)` sets `reclaiming = true` **synchronously** before `await terminateWorker(1)`, then marks `terminated = true`.
 5. Rolling back from Gen 3 → Gen 2 computes `nextRollbackAnchor(gen2, parentUsable = false) = 0`, automatically falling back to the unbrickable Gen 0 anchor instead of a reclaiming/terminated Gen 1.
 
+### Trace D — Reflective Non-Interference, Evolution Side Channels & Ratchet Immunity (`examples/noninterference/`)
+
+1. **Per-generation 2-safety NI (`demo.ts`):** `leak-bounded-scan` (inspects at most 4 records) passes every empirical utility probe and its own pointwise proof, yet fails `RootObligation.Relational` at `preBootGate` before any Worker boots because prepending 4 secrets pushes a public match out of window (`[10]` → `[]`). Utility ratchets `P0 -> P1 -> P2` while confidentiality stays anchored to `P0`; host `rollback()` to `P1` re-admits `first-match` (`[10, 25]` → `[10]`).
+2. **Evolution side channels (`reflective.ts`):** Even when every query policy (`deny-all`, `complete`) is formally verified NI, an ungated length trigger (`tags.length > 3`) leaks secret count through *whether* the system upgrades (`[[], []]` vs `[[], [10]]`). Gating **both** `proto:query-policy` and `proto:reflection-policy` (`trigger_harness.dfy`) rejects leaking triggers with 0 Workers booted and keeps public outputs (`[[], [10], [10, 25]]`) and policy-index trajectories (`[0, 1, 2, 2]`) identical across low-equivalent traces — unless a secret-peeking `shadowGate` vetoes evolution (`Theorem_SecretGate_Insufficient`).
+3. **Meta-trigger leak vs. Ratchet Immunity (`open_reflection.ts`):** Even when every query policy *and* every first-order trigger (`trigger-ni-to-first`, `trigger-ni-to-complete`) passes Dafny NI, a secret-dependent meta-decision choosing which verified trigger to install leaks on step 3 (`[[], [], [10]]` vs `[[], [], [10, 25]]`). Once the ratchet reaches deterministic `P2` (`out == PublicMatches`), behavioral latitude drops to zero: an ungated secret-peeking trigger swaps live TypeScript implementations (`policy-complete-p2` → `policy-complete-accum-p2`) on the secret trace with zero output divergence (`[[10, 25], [10, 25]]`). Host `rollback()` back to `P1` restores latitude and immediately re-opens the leak (`[[10, 25], [10, 25]]` vs `[[10, 25], [10]]`).
+
 ---
 
 ## 3. Writing Your Own Proof-Carrying Protocol
@@ -92,9 +106,12 @@ npm run verify:quint    # lemmascript-quint check + Quint sim + 3 negative contr
 npm run verify:tlc      # Exhaustive TLC (20.5M states) + 3 TLC negative controls
 npm run test:mbt        # Live Quint MBT conformance against real Node 24 Workers (40 traces)
 npm run test:core       # 9 core runtime, TOCTOU, shutdown, concurrent-boot, aborted-commit & security tests
-npm run test:allocator  # Consolidated 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
-npm run demo            # Consolidated allocator & specification-ratcheting demo (P0->P1->P2)
-npm run verify          # Run all CI checks (excluding TLC)
+npm run test:allocator       # Consolidated 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
+npm run test:noninterference # 2-safety Non-Interference, side-channel leaks, P0->P1->P2 ratchet & rollback
+npm run test:reflective-ni   # reflective_composition.dfy (34 VCs) + dual-protocol live Worker tests
+npm run test:open-reflection # open_reflection.dfy (65 VCs) + meta-trigger leak, P2 Ratchet Immunity & rollback
+npm run demo                 # Consolidated allocator & specification-ratcheting demo (P0->P1->P2)
+npm run verify               # Run all CI checks (excluding TLC)
 ```
 
 For optional live LLM specification-discovery runs (requiring `OPENAI_API_KEY` and `OPENAI_MODEL`), see [`experiments/llm-ratchet/README.md`](./experiments/llm-ratchet/README.md).

@@ -16,6 +16,7 @@
     "test:allocator": "node scripts/verify.mjs allocator",
     "test:noninterference": "node scripts/verify.mjs noninterference",
     "test:reflective-ni": "node scripts/verify.mjs reflective-ni",
+    "test:open-reflection": "node scripts/verify.mjs open-reflection",
     "demo": "node examples/allocator/demo.ts",
     "verify": "node scripts/verify.mjs all"
   }

@@ -120,6 +120,10 @@ jobs:
         working-directory: theseus-lemmascript
         run: npm run test:reflective-ni
 
+      - name: Open-ended reflective NI & ratchet immunity suite
+        working-directory: theseus-lemmascript
+        run: npm run test:open-reflection
+
       - name: Self-reflective demo smoke test
         working-directory: theseus-lemmascript
         run: npm run demo
