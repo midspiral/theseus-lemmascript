@@ -16,10 +16,10 @@ A second formal domain running on **untouched `src/`** (zero kernel edits): a re
 
 Per-generation non-interference is **necessary but insufficient** for a self-modifying system: if Gen 0 (`deny-all`) and Gen 1 (`complete`) are both individually verified NI, choosing *whether* to evolve based on secret data (e.g., total record count `tags.length > 3` or secret-dependent reflection freeze) still leaks secrets across generations (`[[], []]` vs `[[], [10]]`).
 
-[reflective_composition.dfy](reflective_composition.dfy) mechanically proves (0 assumes, 0 axioms) three theorems:
-1. **Sufficiency (`Theorem_ReflectiveTraceNonInterference`):** Per-generation Policy NI + Reflection Trigger NI + Low-Observable Admission Gate ⟹ identical public outputs **and** identical generation trajectories on low-equivalent traces.
-2. **Necessity of Trigger NI (`Theorem_PerGenNI_Insufficient`):** Constructive counterexample where every policy is proved NI and the gate is low-observable, yet `|tags| > 3` breaks trace NI.
-3. **Necessity of Low-Observable Gates (`Theorem_SecretGate_Insufficient`):** Constructive counterexample where every policy *and* the trigger are proved NI, yet a secret-peeking admission gate breaks trace NI.
+[reflective_composition.dfy](reflective_composition.dfy) mechanically proves (0 assumes, 0 axioms) three results for a fixed policy catalog, trigger, and gate over arbitrary finite traces:
+1. **Sufficiency (`Theorem_ReflectiveTraceNonInterference`):** Per-generation Policy NI + Reflection Trigger NI + Low-Observable Admission Gate ⟹ identical public outputs **and** identical policy-index trajectories on low-equivalent traces.
+2. **Trigger NI cannot be dropped in general (`Theorem_PerGenNI_Insufficient`):** Constructive counterexample where every policy is proved NI and the gate is low-observable, yet `|tags| > 3` breaks trace NI.
+3. **Low-observable gates cannot be dropped in general (`Theorem_SecretGate_Insufficient`):** Constructive counterexample where every policy *and* the trigger are proved NI, yet a secret-peeking admission gate breaks trace NI.
 
 [reflective.ts](reflective.ts) and [tests/reflective_noninterference.test.ts](../../tests/reflective_noninterference.test.ts) reproduce all three theorems on live Node 24 Workers by gating **both** `proto:query-policy` and `proto:reflection-policy` (`decideNextPolicy`, checked by [trigger_harness.dfy](trigger_harness.dfy)) on the untouched microkernel.
 

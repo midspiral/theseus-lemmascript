@@ -11,6 +11,7 @@ import {
   buildReflectiveBlueprint,
   createReflectivePreBootGate,
   createReflectiveShadowGate,
+  getActivePolicyIndex,
   runTraceOnVessel,
 } from "../examples/noninterference/reflective.ts";
 import {
@@ -23,7 +24,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const COMPOSITION_DFY = resolve(__dirname, "../examples/noninterference/reflective_composition.dfy");
 
-test("Dafny Reflective Non-Interference Composition Theorem + Necessity Counterexamples (0 errors, axiom-free)", () => {
+test("Dafny Reflective Non-Interference Composition Theorem + Non-Redundancy Counterexamples (0 errors, axiom-free)", () => {
   const src = readFileSync(COMPOSITION_DFY, "utf8");
   for (const line of src.split("\n")) {
     const code = line.replace(/\/\/.*$/, "");
@@ -135,20 +136,21 @@ test("Reflective Non-Interference on live Workers: evolution side-channel leaks,
           1, { moduleId: "agent", exportName: "proposeTrigger" }, TRIGGER_PUBLIC_STARVATION,
         ).promise;
         assert.equal(ok.ok && ok.value.stage, "committed");
-        return await runTraceOnVessel(v, trace);
+        const obs = await runTraceOnVessel(v, trace);
+        return { obs, terminalPolicyIndex: getActivePolicyIndex(v) };
       } finally {
         await v.shutdown();
       }
     };
 
-    const obsPub = await runVerified([sPub, multiPub, multiPub], true);
-    const obsSec = await runVerified([sSec4, multiSec, multiSec], false);
+    const resPub = await runVerified([sPub, multiPub, multiPub], true);
+    const resSec = await runVerified([sSec4, multiSec, multiSec], false);
 
-    assert.deepEqual(obsPub.map(x => x.out), [[], [10], [10, 25]]);
-    assert.deepEqual(obsSec.map(x => x.out), [[], [10], [10, 25]]);
-    assert.deepEqual(obsPub.map(x => x.policyIndex), [0, 1, 2]);
-    assert.deepEqual(obsSec.map(x => x.policyIndex), [0, 1, 2]);
-    assert.deepEqual(obsPub.map(x => x.specName), obsSec.map(x => x.specName));
+    assert.deepEqual(resPub.obs.map(x => x.out), [[], [10], [10, 25]]);
+    assert.deepEqual(resSec.obs.map(x => x.out), [[], [10], [10, 25]]);
+    assert.deepEqual([...resPub.obs.map(x => x.policyIndex), resPub.terminalPolicyIndex], [0, 1, 2, 2]);
+    assert.deepEqual([...resSec.obs.map(x => x.policyIndex), resSec.terminalPolicyIndex], [0, 1, 2, 2]);
+    assert.deepEqual(resPub.obs.map(x => x.specName), resSec.obs.map(x => x.specName));
   }
 
   // 4. Live Secret-Peeking Admission Gate Counterexample (Theorem 3):

@@ -347,6 +347,12 @@ export interface StepObservation {
   evolveStage: string;
 }
 
+export function getActivePolicyIndex(vessel: Vessel, genId = vessel.getActiveGenId()): number {
+  const bp = vessel.getBlueprint(genId);
+  const q = getProtocolModule(bp, "proto:query-policy")?.mod;
+  return typeof q?.meta?.policyIndex === "number" ? q.meta.policyIndex : 0;
+}
+
 export async function runTraceOnVessel(
   vessel: Vessel,
   trace: Array<{ tags: number[]; secrets: boolean[]; values: number[]; queryTag: number; minValue: number }>,
@@ -412,7 +418,8 @@ async function main() {
       ).promise;
       if (!ok.ok || ok.value.stage !== "committed") throw new Error("Expected verified NI trigger to commit");
       if (printTriggerChecks) console.log(`   - ${TRIGGER_PUBLIC_STARVATION.id}: ${ok.value.stage} gen=${ok.value.genId}`);
-      return await runTraceOnVessel(v, trace);
+      const obs = await runTraceOnVessel(v, trace);
+      return { obs, terminalPolicyIndex: getActivePolicyIndex(v) };
     } finally {
       await v.shutdown();
     }
@@ -429,10 +436,12 @@ async function main() {
 
   const verA = await runVerified([sPub, multiPub, multiPub], true);
   const verB = await runVerified([sSec4, multiSec, multiSec], false);
+  const polA = [...verA.obs.map(x => x.policyIndex), verA.terminalPolicyIndex];
+  const polB = [...verB.obs.map(x => x.policyIndex), verB.terminalPolicyIndex];
   console.log(`\n3. Autonomous P0 -> P1 -> P2 evolution across low-equivalent 3-step traces:`);
-  console.log(`   - Public-only trace:    outs=${JSON.stringify(verA.map(x => x.out))} | policies=${JSON.stringify(verA.map(x => x.policyIndex))}`);
-  console.log(`   - Low-eq +secrets:      outs=${JSON.stringify(verB.map(x => x.out))} | policies=${JSON.stringify(verB.map(x => x.policyIndex))}`);
-  console.log("   -> Identical public outputs AND identical generation/spec trajectories!");
+  console.log(`   - Public-only trace:    outs=${JSON.stringify(verA.obs.map(x => x.out))} | policy-indices=${JSON.stringify(polA)}`);
+  console.log(`   - Low-eq +secrets:      outs=${JSON.stringify(verB.obs.map(x => x.out))} | policy-indices=${JSON.stringify(polB)}`);
+  console.log("   -> Identical public outputs AND identical policy-index trajectories!");
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

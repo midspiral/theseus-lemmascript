@@ -6,16 +6,17 @@ include "root.dfy"
 // Answers: "If every generation is non-interfering, under what conditions is
 // the evolving system itself non-interfering?"
 //
-// Proves (0 assumes, 0 axioms):
+// Proves (0 assumes, 0 axioms) for a fixed policy catalog, trigger, and gate
+// over arbitrary finite traces:
 //   1. Theorem_ReflectiveTraceNonInterference (Sufficiency):
 //        AllPoliciesNI && TriggerNI && GateLowObservable
 //        ==> TraceLowEq(tr1, tr2) ==> identical public outputs AND identical
-//            generation trajectories across arbitrary self-modification sequences.
-//   2. Theorem_PerGenNI_Insufficient (Necessity of TriggerNI):
+//            policy-index trajectories across arbitrary self-modification sequences.
+//   2. Theorem_PerGenNI_Insufficient (TriggerNI cannot be dropped in general):
 //        Even when EVERY policy in the catalog is proved NI and admission is
 //        low-observable, a length-based trigger (`|tags| > 3`) leaks secrets
 //        through which verified policy becomes active: [[], []] != [[], [10]].
-//   3. Theorem_SecretGate_Insufficient (Necessity of GateLowObservable):
+//   3. Theorem_SecretGate_Insufficient (GateLowObservable cannot be dropped in general):
 //        Even when EVERY policy AND the reflection trigger are proved NI, a
 //        secret-peeking admission gate STILL leaks secrets across generations:
 //        [[], [10]] != [[], []].
@@ -34,7 +35,7 @@ module ReflectiveNonInterference {
 
   datatype TraceResult = TraceResult(
     outs: seq<seq<int>>,
-    gens: seq<int>
+    policyIndices: seq<int>
   )
 
   type QueryPolicy = QueryStep --> seq<int>
@@ -144,12 +145,12 @@ module ReflectiveNonInterference {
       var out := policies[startGen](s);
       var nextG := NextGen(|policies|, trigger, gate, s, startGen, out);
       var rest := RunTrace(policies, trigger, gate, trace[1..], nextG);
-      TraceResult([out] + rest.outs, [startGen] + rest.gens)
+      TraceResult([out] + rest.outs, [startGen] + rest.policyIndices)
   }
 
   // -------------------------------------------------------------------------
   // Theorem 1 (Sufficiency): Per-Gen NI + Trigger NI + Low-Observable Gate
-  //   ==> Whole-System Trace Non-Interference (both outputs AND generations!)
+  //   ==> Whole-System Trace Non-Interference (outputs AND policy-index trajectories!)
   // -------------------------------------------------------------------------
   lemma Theorem_ReflectiveTraceNonInterference(
     policies: seq<QueryPolicy>,
@@ -243,7 +244,7 @@ module ReflectiveNonInterference {
   }
 
   // -------------------------------------------------------------------------
-  // Theorem 2 (Necessity of TriggerNI):
+  // Theorem 2 (TriggerNI cannot be dropped in general):
   //   Two verified NI policies + low-observable gate + total-length trigger
   //   (`|tags| > 3`) violate trace-level NI on low-equivalent 2-step traces!
   // -------------------------------------------------------------------------
@@ -286,7 +287,7 @@ module ReflectiveNonInterference {
   }
 
   // -------------------------------------------------------------------------
-  // Theorem 3 (Necessity of GateLowObservable):
+  // Theorem 3 (GateLowObservable cannot be dropped in general):
   //   Two verified NI policies + verified NI trigger + secret-peeking gate
   //   (`|tags| == |PublicTags|`) STILL violate trace-level NI!
   // -------------------------------------------------------------------------
