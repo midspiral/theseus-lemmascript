@@ -1,6 +1,6 @@
 # Theseus Tutorial: Code Walkthrough & Execution Traces
 
-This walkthrough covers the entire codebase in reading order — four source files (`src/`), one formal kernel proof, one contract-linked transition model, and two self-reflective proof-carrying applications (`examples/allocator/` and `examples/noninterference/`).
+This walkthrough covers the entire codebase in reading order — four source files (`src/`), one formal kernel proof, one contract-linked transition model, and the proof-carrying examples (`examples/allocator/`, `examples/noninterference/`, and `examples/observational/`).
 
 ---
 
@@ -31,11 +31,15 @@ examples/noninterference/
   reflective_composition.dfy  Dafny proof (34 VCs): Trace NI composition + trigger & veto-gate counterexamples
   open_reflection.dfy  Dafny proof (69 VCs): open-ended composition, meta-trigger leak & P2 maximality/immunity
   gate.ts / candidates.ts / triggers.ts / demo.ts / reflective.ts / open_reflection.ts
+examples/observational/
+  observational_reflection.dfy  Dafny proof (52 VCs): unified ObsEq maximality, cost-channel enrichment & P3 immunity
+  cost_harness.dfy     Immutable ratchet harness for proto:cost-query-policy (P2_Value -> P2_CostNI -> P3_FixedCost8)
+  demo.ts              Cost-instrumented candidates, runtime domain guard, and paired scenario runner
 tests/
   core.test.ts         9 core runtime, concurrency & security tests
   kernel_mbt.test.ts   Live Quint MBT conformance (40 traces, 991 steps on real Workers)
   allocator.test.ts    End-to-end 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
-  noninterference.test.ts / reflective_noninterference.test.ts / open_reflection.test.ts
+  noninterference.test.ts / reflective_noninterference.test.ts / open_reflection.test.ts / observational.test.ts
 experiments/llm-ratchet/  (optional — not required by `npm run verify` or `npm run demo`)
   README.md            Summary of 4 recorded live LLM specification-discovery trials (P0 -> P1_LLM -> P2_LLM)
   live-ratchet.ts      OpenAI /v1/responses live discovery runner against untouched examples/allocator/ gates
@@ -80,6 +84,7 @@ experiments/llm-ratchet/  (optional — not required by `npm run verify` or `npm
 1. **Per-generation 2-safety NI (`demo.ts`):** `leak-bounded-scan` (inspects at most 4 records) passes every empirical utility probe and its own pointwise proof, yet fails `RootObligation.Relational` at `preBootGate` before any Worker boots because prepending 4 secrets pushes a public match out of window (`[10]` → `[]`). Utility ratchets `P0 -> P1 -> P2` while confidentiality stays anchored to `P0`; host `rollback()` to `P1` re-admits `first-match` (`[10, 25]` → `[10]`).
 2. **Evolution side channels (`reflective.ts`):** Even when every query policy (`deny-all`, `complete`) is formally verified NI, an ungated length trigger (`tags.length > 3`) leaks secret count through *whether* the system upgrades (`[[], []]` vs `[[], [10]]`). Gating **both** `proto:query-policy` and `proto:reflection-policy` (`trigger_harness.dfy`) rejects leaking triggers with 0 Workers booted and keeps public outputs (`[[], [10], [10, 25]]`) and policy-index trajectories (`[0, 1, 2, 2]`) identical across low-equivalent traces — unless a secret-peeking `shadowGate` vetoes evolution (`Theorem_SecretGate_Insufficient`).
 3. **Meta-trigger leak vs. Ratchet Immunity (`open_reflection.ts`):** Even when every query policy *and* every first-order trigger (`trigger-ni-to-first`, `trigger-ni-to-complete`) passes Dafny NI, a secret-dependent meta-decision choosing which verified trigger to install leaks on step 3 (`[[], [], [10]]` vs `[[], [], [10, 25]]`). Once the ratchet reaches deterministic `P2` (`out == PublicMatches`), behavioral latitude drops to zero: an ungated secret-peeking trigger swaps live TypeScript implementations (`policy-complete-p2` → `policy-complete-accum-p2`) on the secret trace with zero output divergence (`[[10, 25], [10, 25]]`). Host `rollback()` back to `P1` restores latitude and immediately re-opens the leak (`[[10, 25], [10, 25]]` vs `[[10, 25], [10]]`).
+4. **Observational maximality (`examples/observational/demo.ts`):** When logical step count `cost` becomes observable (`ObsCostEq`, bounded stores `<= 8`), unpadded `P2` leaks secret count (`cost 1` vs `4`) and is blocked once the relational obligation strengthens to `P2_CostNI`. Under `P2_CostNI`, swapping two individually cost-NI padded policies (`cost 8` vs `12`) still leaks via `cost` (`[8, 8]` vs `[8, 12]`). Tightening to `P3_FixedCost8` blocks `pad12`, allows live swaps between distinct 8-step implementations (`cost-pad8-rec-p3` ↔ `cost-pad8-accum-p3`) with identical `(out, cost)` observations, and host `rollback()` back to `P2_CostNI` re-opens the cost leak.
 
 ---
 
@@ -110,6 +115,7 @@ npm run test:allocator       # Consolidated 2x2 matrix, security, P0->P1->P2 rat
 npm run test:noninterference # 2-safety Non-Interference, side-channel leaks, P0->P1->P2 ratchet & rollback
 npm run test:reflective-ni   # reflective_composition.dfy (34 VCs) + dual-protocol live Worker tests
 npm run test:open-reflection # open_reflection.dfy (69 VCs) + meta-trigger leak, P2 swap immunity & rollback
+npm run test:observational   # observational_reflection.dfy (52 VCs) + cost leak, P3_FixedCost8 immunity & rollback
 npm run demo                 # Consolidated allocator & specification-ratcheting demo (P0->P1->P2)
 npm run verify               # Run all CI checks (excluding TLC)
 ```
