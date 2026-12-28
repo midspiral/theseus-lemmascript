@@ -1,85 +1,65 @@
 # The Story of Theseus
 
-Theseus explores a single question: **how can a running program modify itself without silently breaking the rules you care about?**
+## What Theseus actually is
 
-The repository is organized as a small verified microkernel (`src/`, 4 files) plus three examples that climb one conceptual staircase — from changing code, to changing specifications, to changing what counts as observable.
+Theseus is a tiny host (`src/`) that runs live code inside a Worker and lets that code propose replacements for itself. Before a replacement can go live, it has to pass **two host gates**:
+1. **Before booting (`preBootGate`):** a formal proof check (Dafny).
+2. **In an isolated shadow Worker (`shadowGate`):** concrete runtime tests.
 
----
+And the host always keeps an unbrickable **rollback** back to earlier versions.
 
-## The Microkernel (`src/`)
-
-Theseus runs live code inside a Node.js Worker Thread and lets that code propose replacements for itself. The host stays in control through five rules (verified in Dafny and Quint/TLC):
-
-1. **Protocols** name the extension points that are allowed to change.
-2. **Generations** give each version an immutable snapshot.
-3. **Two admission gates** govern every swap:
-   - `preBootGate` checks static or formal evidence *before* any new Worker boots.
-   - `shadowGate` runs empirical checks inside an isolated shadow Worker without touching live state.
-4. **Capabilities** never escalate across replacements.
-5. **Pinning and rollback** keep in-flight requests safe while letting the host revert to an earlier generation — all the way back to Generation 0.
-
-The microkernel itself knows nothing about Dafny, proofs, allocators, or security policies. It enforces *when* evidence must be checked and *how* swaps commit or revert; each application decides *what* counts as evidence.
+Everything else in the repo is **three steps up one single question**: *how do you let a running system change itself safely?*
 
 ---
 
-## Step 1: Changing Code, Then Tightening the Rules (`examples/allocator/`)
+## Step 1 (`examples/allocator`) — Changing code, then changing the rules
 
-The first example puts a resource allocator behind `preBootGate` (LemmaScript + Dafny) and `shadowGate` (empirical fairness probes).
-
-- **Implementation reflection:** Generation 0 is a greedy allocator satisfying basic safety (`P0`: never exceed the budget, and giving more budget never hurts any requester). On `[10, 10, 10]` with budget `12`, it starves the third requester (`[10, 2, 0]`). Swapping in a better implementation exposes why both gates matter:
-  - An all-zeros allocator passes formal safety (`P0`), but fails empirical fairness (`shadowGate`).
-  - A sneaky hybrid allocator passes *every* empirical fairness probe, yet silently violates monotonicity (`[5, 0, 0] → [2, 2, 2]` when budget rises from `5` to `6`), so Dafny rejects it at `preBootGate` before a Worker ever boots.
-  - A verified equal-share allocator passes both gates — yet on `[1, 1, 10]` with budget `12`, it wastes 6 units (`[1, 1, 4]`) while still satisfying `P0`.
-
-- **Specification reflection (the ratchet):** To prevent future replacements from re-introducing waste or starvation, the running system can **strengthen its own specification** (`P0 → P1: work-conserving → P2: max-min fair`). Each proposed replacement must prove that the new specification implies the currently active one (`NextSpec ==> PrevSpec`) and is realizable by the proposed code.
-  - Between `P1` and `P2`, the TypeScript code and Dafny proof are **byte-for-byte identical** — only the standard imposed on future replacements changes.
-  - Once `P2` is active, the system cannot weaken its own rules back to `P1`; only the host operator calling `rollback()` can relax them.
-
-In optional live trials ([`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md)), an LLM given the waste counterexample discovered an unexpected intermediate rule (`P1_LLM`), then exact work conservation (`P2_LLM`), while `preBootGate` blocked 11 of 15 empirical-probe-passing attempts that broke monotonicity on unseen inputs.
+- **Changing code:** Start with a greedy allocator that obeys basic safety (never exceed budget, more budget never hurts anyone), notice it starves someone (`[10, 2, 0]`), and swap in a fairer one (`[4, 4, 4]`). Dafny catches sneaky replacements that pass every test case yet break monotonicity.
+- **Changing the rules (the "ratchet"):** Next, the running system can **tighten its own specification** for all future replacements (`P0 → P1 → P2`). Once tightened, it can't weaken the rules back down — only the host operator calling `rollback()` can relax them.
 
 ---
 
-## Step 2: Does Verifying Every Version Verify *Switching* Between Versions? (`examples/noninterference/`)
+## Step 2 (`examples/noninterference`) — Wait: does verifying every version verify *switching* between versions?
 
-The second example moves to confidentiality: a data store mixes **public** and **secret** records, and changing secret records must never change what a public observer sees (**2-safety non-interference**).
+Switch to a confidentiality rule: a database mixes **public** and **secret** records. Changing secret records must never change what a public user sees (**non-interference**).
 
-1. **Per-generation non-interference:** A bounded scan (inspecting at most 4 records) never returns a secret value and passes every empirical probe, yet prepending 4 secret records pushes a public record out of window (`[10] → []`). Dafny catches it at `preBootGate`. Utility then ratchets `P0 → P1 → P2` while confidentiality stays anchored at `P0`.
-2. **The evolution side channel:** Suppose Generation 0 (`deny-all`) is proved non-interfering, and Generation 1 (`complete`, returning all matching public records) is *also* proved non-interfering. **Switching from Generation 0 to Generation 1 can still leak secrets:**
-   - If a reflection trigger upgrades once the store has more than 3 records, an attacker sees `[]` vs. `[10]` on the next query and learns there were hidden secrets.
-   - Even if *both* the policies and the trigger are proved non-interfering, a **veto-only admission gate** that defers upgrades while a secret is present still leaks: two runs start on `deny-all`, end on `complete`, and receive literally the same input on step 2 after the secret is gone — yet return `[10]` vs. `[]` because one upgraded earlier than the other.
-   - Even if every policy and every first-order trigger is proved non-interfering, a secret-dependent meta-decision choosing *which verified trigger* to install still leaks on step 3.
+Here is the surprise:
+- Suppose version A (`return []`) is 100% proved secret-free.
+- Suppose version B (`return all matching public records`) is 100% proved secret-free.
+- **Switching from A to B can still leak a secret.**
+  - If the **trigger** says *"upgrade once the database has > 3 records"*, an attacker sees `[]` vs. `[10]` on the next query and learns there were hidden secret records.
+  - Even if the trigger is *also* proved secret-free, a **veto-only gate** (*"defer upgrades while a secret is present"*) still leaks: two runs start on A, end on B, get the exact same input on step 2 after the secret is gone, and return `[10]` vs. `[]` because one upgraded earlier than the other.
 
-   The lesson: *verifying every program a system may become does not suffice to verify the process of becoming.* To preserve trace-level non-interference across self-modification, the computation, the reflection trigger, and the admission gate must all respect low-equivalence.
+So **verifying every version isn't enough**: the *code*, the *trigger*, and the *admission gate* all have to ignore secrets.
 
-3. **Wiggle room (latitude) and specification maximality:** Why did switching leak in the first place? Because underspecified contracts (`P0`, `P1`) intentionally allow multiple distinct answers (`[]`, `[10]`, `[10, 25]`). That wiggle room is what lets a reflective system adapt — and it is the exact same wiggle room that lets *which version runs* carry a secret.
-   - Once the ratchet reaches `P2` (*return every matching public record*), wiggle room drops to zero: only one output is legal for any input.
-   - At `P2`, **every subsequent realizable strengthening is extensionally identical to `P2`** (specification evolution has reached its limit), and output-level evolution leaks disappear even under untrusted triggers or veto gates — while the system can still hot-swap structurally different implementations underneath (recursive vs. tail-recursive accumulator).
-   - Host `rollback()` from `P2` back to `P1` restores wiggle room and immediately re-opens the leak.
-
----
-
-## Step 3: Maximality Depends on What the Observer Can See (`examples/observational/`)
-
-Is `P2` truly the end of the road? **Only if the observer sees pure return values.**
-
-Suppose the observer can also see a logical step count `cost` alongside the output list `out` (over bounded stores of at most 8 records):
-
-| Specification | What Remains Malleable (Within the Modeled Observations) |
-|---|---|
-| `P2_Value` | Implementation and logical cost |
-| `P2_CostNI` | Implementation and choice of individually cost-NI cost |
-| `P3_FixedCost8` | Implementation alone (`pad8-rec` ↔ `pad8-accum`) |
-
-1. A linear scan satisfying value-maximal `P2` leaks secret count through `cost` (`1` step vs. `4` steps).
-2. Strengthening the relational obligation to `P2_CostNI` blocks the unpadded scan and admits padded versions (e.g., padded to 8 steps or 12 steps). Both are individually cost-non-interfering — yet choosing between 8-step and 12-step based on secrets leaks again (`[8, 8]` vs. `[8, 12]`, even while returned lists stay `[10, 25]`).
-3. Because widening the observation relation creates fresh wiggle room along the `cost` axis, `P2` is no longer maximal. Ratcheting one rung higher to `P3_FixedCost8` (*return all matching public records AND take exactly 8 steps*) restores both immunity and maximality modulo `(out, cost)` — while still allowing live swaps between structurally distinct 8-step algorithms. Rolling back to `P2_CostNI` re-opens the cost leak.
+**Then comes a twist:** What happens if you ratchet the spec all the way up to `P2` (*"must return every matching public record"*)?
+- Under `P0` or `P1`, there is **wiggle room** — multiple different answers are legal (`[]` vs. `[10]` vs. `[10, 25]`). That wiggle room is what lets switching versions smuggle a secret.
+- Under `P2`, there is **zero wiggle room** — only one answer is legal for any input. Even if the trigger or gate cheats and peeks at secrets, every version allowed past Dafny gives the exact same answer, so the leak vanishes. You can still refactor code underneath (say recursive → accumulator), and no stronger spec is even possible (`P2` is **maximal**).
+- Roll back from `P2` to `P1`, wiggle room comes back, and the leak comes right back.
 
 ---
 
-## The Thread Running Through All Three
+## Step 3 (`examples/observational`) — Wait: is `P2` really the end of the road?
 
-1. **Malleability comes from specification latitude** — the gap between what the rules forbid and what they pin down.
-2. **Reflection turns latitude into state** — the choice of *which* verified version runs (or *when* an upgrade is admitted) can carry information across steps unless triggers and gates obey the same discipline.
-3. **Monotone ratcheting trades latitude for immunity** — tightening the rules eventually leaves only implementation freedom, until a richer observation model reveals new distinctions and starts the cycle one level up.
+**Only if the attacker can only see the return value.**
 
-For the file map, verification commands, and Trusted Computing Base, see [`README.md`](./README.md). For step-by-step runtime traces, see [`TUTORIAL.md`](./TUTORIAL.md).
+What if the observer can also see **how many steps the query took (`cost`)**?
+
+Immediately, two things break even though `P2` was "maximal" and "leak-proof" in Step 2:
+1. **A normal linear scan leaks through `cost`:** It returns the exact right public answer (`P2`), yet takes 1 step on 1 public record and 4 steps when 3 hidden secrets are present.
+2. **Even individually cost-safe versions leak when you switch between them:** Fix #1 by requiring `cost` not to depend on secrets (`P2_CostNI`), achieved by padding every query up to a fixed step budget (for stores up to 8 records). Now suppose you have two individually cost-safe versions — one padded to **8 steps**, one padded to **12 steps**. Neither leaks secrets on its own. Yet switching from 8-step to 12-step when a secret is present leaks again: the returned lists are identical (`[10, 25]`), while the observed costs diverge (`8` vs. `12`).
+
+**Why?** Because once `cost` becomes observable, `P2` is no longer maximal — there is new wiggle room along the `cost` axis.
+
+**And how does the ratchet respond?** It climbs one more rung to **`P3_FixedCost8`** (*"return every matching public record AND take exactly 8 steps"*):
+- Now the 12-step version is rejected before booting.
+- You can *still* swap between two genuinely different algorithms (recursive vs. accumulator) as long as both take 8 steps — so the code stays changeable — while the cost leak closes again.
+- And rolling back from `P3` to `P2_CostNI` re-opens the 8-vs-12 cost leak.
+
+---
+
+## The whole story in three lines
+
+1. **Step 1:** A live system can safely change its code *and* ratchet its own rules upward.
+2. **Step 2:** Under reflection, wiggle room in the rules lets *which version runs* (or *when* it upgrades) leak secrets; ratcheting to a tight spec (`P2`) removes wiggle room and closes that channel.
+3. **Step 3:** "Tight / maximal" is always **relative to what the observer can see** — adding a new observation (step count) creates fresh wiggle room, re-opens the evolution leak, and requires ratcheting along the new axis (`P3`).
