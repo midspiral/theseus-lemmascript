@@ -124,16 +124,26 @@ test("Proof-Carrying Non-Interference (P0 -> P1 -> P2): side-channel leaks pass 
       assert.equal(q2.value.historyLen, 2);
     }
 
-    // Downgrades under P2 rejected (identical complete query back to P1, or Gen 0 deny-all to P0)
+    // Downgrades under P2 rejected (complete back to P1, first-match under P1 or P2, or Gen 0 deny-all to P0)
     assert.equal((await propose(COMPLETE_QUERY_P1)).stage, "rejected_preboot");
+    assert.equal((await propose(FIRST_PUBLIC_MATCH_P1)).stage, "rejected_preboot");
+    assert.equal((await propose(FIRST_PUBLIC_MATCH_P2)).stage, "rejected_preboot");
     assert.equal((await propose(GEN0_DENY_ALL)).stage, "rejected_preboot");
     assert.equal(vessel.getActiveGenId(), genP2);
 
-    // Host rollback to P1 -> identical complete query under P1 accepted again!
+    // Host rollback to P1 -> first-match under P1 accepted again, visibly changing [10, 25] -> [10]!
     vessel.rollback();
     assert.equal(vessel.getActiveGenId(), genP1);
     assert.equal(getActiveSpecMeta(vessel).specName, "P1:non-interference+filter-hit");
-    assert.equal((await propose(COMPLETE_QUERY_P1)).stage, "committed");
+    assert.equal((await propose(FIRST_PUBLIC_MATCH_P1)).stage, "committed");
+    const q3 = await vessel.runStep<{ out: number[]; historyLen: number }>(
+      1, { moduleId: "agent", exportName: "runQuery" }, multiHit,
+    ).promise;
+    assert.equal(q3.ok, true);
+    if (q3.ok) {
+      assert.deepEqual(q3.value.out, [10]);
+      assert.equal(q3.value.historyLen, 3);
+    }
   } finally {
     await vessel.shutdown();
   }

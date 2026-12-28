@@ -168,6 +168,10 @@ const stages = {
   allocator() {
     run("node", ["--test", "tests/allocator.test.ts"]);
   },
+
+  noninterference() {
+    run("node", ["--test", "tests/noninterference.test.ts"]);
+  },
 };
 
 const cmd = process.argv[2] ?? "all";
@@ -178,9 +182,10 @@ if (cmd === "all") {
   stages.mbt();
   stages.core();
   stages.allocator();
+  stages.noninterference();
 } else if (cmd in stages) {
   stages[cmd]();
 } else {
-  console.error(`Unknown stage "${cmd}". Valid: typecheck, dafny, quint, tlc, mutate, mbt, core, allocator, all`);
+  console.error(`Unknown stage "${cmd}". Valid: typecheck, dafny, quint, tlc, mutate, mbt, core, allocator, noninterference, all`);
   process.exit(1);
 }

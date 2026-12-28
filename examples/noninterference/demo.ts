@@ -149,13 +149,16 @@ async function main() {
     if (!q2.ok) throw new Error(q2.error);
     console.log(`\n3. Complete query under P1 (${rCompP1.stage} gen=${rCompP1.genId}) -> byte-identical tightening to P2 (${rCompP2.stage} gen=${rCompP2.genId}): out=${JSON.stringify(q2.value.out)}`);
 
-    const rDown = await propose(COMPLETE_QUERY_P1);
-    console.log(`\n4. Downgrade identical complete query P2 -> P1: ${rDown.stage}`);
+    const rDownComp = await propose(COMPLETE_QUERY_P1);
+    const rDownFirst = await propose(FIRST_PUBLIC_MATCH_P1);
+    console.log(`\n4. Under P2, downgrades are locked out: complete(P1)=${rDownComp.stage}, first-match(P1)=${rDownFirst.stage}`);
 
     vessel.rollback();
     console.log(`5. Host rollback -> Gen ${vessel.getActiveGenId()} (${getActiveSpecMeta(vessel).specName})`);
-    const rReP1 = await propose(COMPLETE_QUERY_P1);
-    console.log(`   Resubmit identical P1 after host rollback: ${rReP1.stage} gen=${rReP1.genId}`);
+    const rReFirst = await propose(FIRST_PUBLIC_MATCH_P1);
+    const q3 = await vessel.runStep<{ genId: number; out: number[] }>(1, { moduleId: "agent", exportName: "runQuery" }, multiHit).promise;
+    if (!q3.ok) throw new Error(q3.error);
+    console.log(`   Re-admit first-match under P1 after host rollback: ${rReFirst.stage} gen=${rReFirst.genId} | out=${JSON.stringify(q3.value.out)} (visibly back from [10,25] -> [10]!)`);
   } finally {
     await vessel.shutdown();
   }

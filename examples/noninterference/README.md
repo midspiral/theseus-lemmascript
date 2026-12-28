@@ -1,6 +1,6 @@
 # Proof-Carrying Non-Interference (`proto:query-policy`)
 
-A second formal domain running on **untouched `src/`** (zero kernel edits): a multi-principal record-query policy governed by immutable **2-safety Non-Interference** (`LowEq(store1, store2) ==> out1 == out2`, where `LowEq` compares `PublicView` — handling insertion, deletion, reordering, or modification of arbitrary secrets).
+A second formal domain running on **untouched `src/`** (zero kernel edits): a record-query policy for a single public observer over records with a binary public/secret classification, governed by immutable **2-safety Non-Interference** (`LowEq(store1, store2) ==> out1 == out2`, where `LowEq` compares `PublicView` — handling insertion, deletion, reordering, or modification of arbitrary secrets).
 
 ## Why 2-Safety Verification Matters Here
 

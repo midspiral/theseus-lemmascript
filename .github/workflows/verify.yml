@@ -112,6 +112,10 @@ jobs:
         working-directory: theseus-lemmascript
         run: npm run test:allocator
 
+      - name: Proof-carrying non-interference suite
+        working-directory: theseus-lemmascript
+        run: npm run test:noninterference
+
       - name: Self-reflective demo smoke test
         working-directory: theseus-lemmascript
         run: npm run demo
