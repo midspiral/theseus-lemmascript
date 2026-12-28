@@ -419,6 +419,29 @@ module OpenReflectiveNonInterference {
             SpecStrengthens(next.spec, anchor) && PolicySatisfies(next.policy, next.spec)
   {}
 
+  lemma Lemma_SpecImpliesNI_Deterministic(sp: PolicySpec)
+    requires ValidSpec(sp) && SpecImpliesNI(sp)
+    ensures SpecDeterministic(sp)
+  {}
+
+  lemma Theorem_RealizableTightSpecIsMaximal(anchor: PolicySpec, stronger: PolicySpec, p: QueryPolicy)
+    requires ValidSpec(anchor) && SpecImpliesNI(anchor)
+    requires ValidSpec(stronger) && SpecStrengthens(stronger, anchor)
+    requires ValidPolicy(p) && PolicySatisfies(p, stronger)
+    ensures SpecEq(stronger, anchor)
+  {
+    forall s: QueryStep, out: seq<int> | ValidStep(s)
+      ensures stronger(s, out) <==> anchor(s, out)
+    {
+      if anchor(s, out) {
+        assert stronger(s, p(s));
+        assert anchor(s, p(s));
+        assert StepLowEq(s, s);
+        assert out == p(s);
+      }
+    }
+  }
+
   lemma Theorem_RatchetClosesEvolutionChannel(
     anchor: PolicySpec,
     st1: ReflectiveState,
@@ -432,7 +455,7 @@ module OpenReflectiveNonInterference {
     tr1: seq<QueryStep>,
     tr2: seq<QueryStep>
   )
-    requires ValidSpec(anchor) && SpecDeterministic(anchor) && SpecImpliesNI(anchor)
+    requires ValidSpec(anchor) && SpecImpliesNI(anchor)
     requires ValidState(st1) && SpecStrengthens(st1.spec, anchor) && PolicySatisfies(st1.policy, st1.spec)
     requires ValidState(st2) && SpecStrengthens(st2.spec, anchor) && PolicySatisfies(st2.policy, st2.spec)
     // ZERO NI assumptions on st1.strategy, st2.strategy, meta1, meta2, pg1, pg2, sg1, sg2!

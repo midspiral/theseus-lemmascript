@@ -29,7 +29,7 @@ examples/noninterference/
   harness.dfy          Immutable ratchet harness for proto:query-policy (P0 -> P1 -> P2)
   trigger_harness.dfy  Immutable Trigger NI harness for proto:reflection-policy (decideNextPolicy)
   reflective_composition.dfy  Dafny proof (34 VCs): Trace NI composition + trigger & veto-gate counterexamples
-  open_reflection.dfy  Dafny proof (65 VCs): open-ended composition, meta-trigger leak & Ratchet Immunity
+  open_reflection.dfy  Dafny proof (69 VCs): open-ended composition, meta-trigger leak & P2 maximality/immunity
   gate.ts / candidates.ts / triggers.ts / demo.ts / reflective.ts / open_reflection.ts
 tests/
   core.test.ts         9 core runtime, concurrency & security tests
@@ -109,7 +109,7 @@ npm run test:core       # 9 core runtime, TOCTOU, shutdown, concurrent-boot, abo
 npm run test:allocator       # Consolidated 2x2 matrix, security, P0->P1->P2 ratchet, anti-downgrade & rollback
 npm run test:noninterference # 2-safety Non-Interference, side-channel leaks, P0->P1->P2 ratchet & rollback
 npm run test:reflective-ni   # reflective_composition.dfy (34 VCs) + dual-protocol live Worker tests
-npm run test:open-reflection # open_reflection.dfy (65 VCs) + meta-trigger leak, P2 Ratchet Immunity & rollback
+npm run test:open-reflection # open_reflection.dfy (69 VCs) + meta-trigger leak, P2 swap immunity & rollback
 npm run demo                 # Consolidated allocator & specification-ratcheting demo (P0->P1->P2)
 npm run verify               # Run all CI checks (excluding TLC)
 ```

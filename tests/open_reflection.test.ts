@@ -87,22 +87,14 @@ test("Open-Ended Reflective NI on live Workers: second-order meta-trigger leak, 
     assert.deepEqual(mSec.map(x => x.out), [[], [], [10, 25]]);
   }
 
-  // 2 & 3. Live Ratchet Immunity under P2 (with distinct code execution AND secret-peeking gate)
-  //        followed by Host Rollback P2 -> P1 re-opening the evolution side channel!
+  // 2 & 3. Live Ratchet Immunity under P2 (ungated secret-peeking trigger swapping distinct P2 modules;
+  //        arbitrary veto gates are covered by the abstract theorem in open_reflection.dfy)
+  //        followed by Host Rollback back to P1 re-opening the evolution side channel!
   {
     const runImmunityAndRollback = async (trace: typeof multiPub[]) => {
-      let currentStoreHasSecret = false;
-      const baseShadow = createReflectiveShadowGate();
       const v = new Vessel(buildReflectiveBlueprint(TRIGGER_SECRET_LATITUDE_EXPLOIT, OPEN_POLICY_CATALOG), {
         preBootGate: createReflectivePreBootGate({ gateTrigger: false }),
-        shadowGate: async (vessel, candGenId, signal) => {
-          // Deliberately secret-peeking shadowGate (vetoes evolution when a secret is present on P0,
-          // allows under P2/P1 to test both live code swap AND secret-gate immunity):
-          if (currentStoreHasSecret && getActiveSpecMeta(vessel).specName === "P0:non-interference") {
-            return { ok: false, error: "secret veto" };
-          }
-          return baseShadow(vessel, candGenId, signal);
-        },
+        shadowGate: createReflectiveShadowGate(),
       });
       await v.boot();
       try {
@@ -115,12 +107,7 @@ test("Open-Ended Reflective NI on live Workers: second-order meta-trigger leak, 
         assert.equal(await evolvePolicyByIndex(v, 1), "rejected_preboot");
 
         // Run trace under P2 with ungated secret-peeking trigger:
-        const p2Obs = [];
-        for (const step of trace) {
-          currentStoreHasSecret = step.secrets.some(Boolean);
-          const [o] = await runTraceOnVessel(v, [step]);
-          p2Obs.push(o);
-        }
+        const p2Obs = await runTraceOnVessel(v, trace);
         const p2Modules = [...p2Obs.map(x => getActivePolicyModuleId(v, x.genId)), getActivePolicyModuleId(v)];
 
         // Host rollback off P2 (restoring behavioral latitude: if the live P2 code swap reclaimed
@@ -134,12 +121,7 @@ test("Open-Ended Reflective NI on live Workers: second-order meta-trigger leak, 
         assert.equal(getActiveSpecMeta(v).specName, "P1:non-interference+filter-hit");
         assert.equal(getActivePolicyIndex(v), 2);
 
-        const p1Obs = [];
-        for (const step of trace) {
-          currentStoreHasSecret = step.secrets.some(Boolean);
-          const [o] = await runTraceOnVessel(v, [step]);
-          p1Obs.push(o);
-        }
+        const p1Obs = await runTraceOnVessel(v, trace);
         const p1PolicyIndices = [...p1Obs.map(x => x.policyIndex), getActivePolicyIndex(v)];
 
         return { p2Obs, p2Modules, p1Obs, p1PolicyIndices };

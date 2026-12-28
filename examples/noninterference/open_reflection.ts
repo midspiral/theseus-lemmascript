@@ -424,12 +424,26 @@ async function main() {
 
   const rA = await runRatchetImmunity([multiPub, multiPub]);
   const rB = await runRatchetImmunity([multiSec4, multiPub]);
-  console.log(`   - Under P2 (public):   outs=${JSON.stringify(rA.underP2.map(x => x.out))} | modules=${JSON.stringify(rA.p2Mods)}`);
-  console.log(`   - Under P2 (+secrets): outs=${JSON.stringify(rB.underP2.map(x => x.out))} | modules=${JSON.stringify(rB.p2Mods)}`);
-  console.log("   -> Distinct live TS code executed under P2, yet 0 secret leakage!");
-  console.log("\n3. Host rollback P2 -> P1 restores specification latitude — exact same trigger now leaks:");
-  console.log(`   - Under P1 (public):   outs=${JSON.stringify(rA.underP1.map(x => x.out))} | policy-indices=${JSON.stringify(rA.p1Pols)}`);
-  console.log(`   - Under P1 (+secrets): outs=${JSON.stringify(rB.underP1.map(x => x.out))} | policy-indices=${JSON.stringify(rB.p1Pols)}`);
+  const p2OutsA = rA.underP2.map(x => x.out);
+  const p2OutsB = rB.underP2.map(x => x.out);
+  console.log(`   - Under P2 (public):   outs=${JSON.stringify(p2OutsA)} | modules=${JSON.stringify(rA.p2Mods)}`);
+  console.log(`   - Under P2 (+secrets): outs=${JSON.stringify(p2OutsB)} | modules=${JSON.stringify(rB.p2Mods)}`);
+  if (JSON.stringify(rA.p2Mods) === JSON.stringify(rB.p2Mods) || !rB.p2Mods.includes(COMPLETE_ACCUM_P2.id)) {
+    throw new Error(`Expected distinct P2 module trajectories including ${COMPLETE_ACCUM_P2.id}`);
+  }
+  if (JSON.stringify(p2OutsA) !== JSON.stringify(p2OutsB)) {
+    throw new Error(`Expected identical P2 outputs, got ${JSON.stringify(p2OutsA)} vs ${JSON.stringify(p2OutsB)}`);
+  }
+  console.log("   -> Verified: distinct live TS modules executed under P2 with identical public outputs.");
+
+  const p1OutsA = rA.underP1.map(x => x.out);
+  const p1OutsB = rB.underP1.map(x => x.out);
+  console.log("\n3. Host rollback off P2 back to P1 restores specification latitude — exact same trigger now leaks:");
+  console.log(`   - Under P1 (public):   outs=${JSON.stringify(p1OutsA)} | policy-indices=${JSON.stringify(rA.p1Pols)}`);
+  console.log(`   - Under P1 (+secrets): outs=${JSON.stringify(p1OutsB)} | policy-indices=${JSON.stringify(rB.p1Pols)}`);
+  if (JSON.stringify(p1OutsA) === JSON.stringify(p1OutsB)) {
+    throw new Error(`Expected P1 rollback runs to diverge, both returned ${JSON.stringify(p1OutsA)}`);
+  }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

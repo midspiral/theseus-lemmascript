@@ -61,13 +61,13 @@ Both executions start on `deny-all`, end on `complete`, and receive the same inp
 
 ## 3. Open-Ended Reflection and Specification Latitude
 
-[`open_reflection.dfy`](./open_reflection.dfy) removes the fixed-catalog, fixed-trigger, and fixed-specification assumptions by modeling policies, specifications, and reflection strategies as arbitrary functions compared by extensional equivalence (65 verified, 0 errors, axiom-free):
+[`open_reflection.dfy`](./open_reflection.dfy) removes the fixed-catalog, fixed-trigger, and fixed-specification assumptions by modeling policies, specifications, and reflection strategies as arbitrary functions compared by extensional equivalence (69 verified, 0 errors, axiom-free):
 
-1. **Open-ended composition (`Theorem_OpenReflectiveTraceNI`):** When the system can synthesize new policies, strengthen specifications monotonically, and replace its own reflection strategy, trace non-interference holds if the initial state, the strategy-update rule (`MetaStrategyNI`), and the admission gates all respect low-equivalence and extensionality.
+1. **Open-ended composition (`Theorem_OpenReflectiveTraceNI`):** When the system can synthesize new policies, strengthen specifications monotonically, and replace its own reflection strategy, trace non-interference holds if the initial state, the strategy-update rule (`MetaStrategyNI`), and the admission gates respect both low-equivalence and extensionality — in particular, admission gates must treat extensionally equivalent proposals identically (public evidence alone does not guarantee extensionality).
 2. **Second-order trigger selection (`Theorem_MetaTriggerLeak`):** Verifying every policy (`PolicyNI`) and every first-order trigger (`StrategyNI`) still leaves a channel if the decision of which verified trigger to install depends on secrets. Choosing between two individually verified triggers (`trigger-ni-to-first` vs. `trigger-ni-to-complete`) produces `[[], [], [10]]` vs. `[[], [], [10, 25]]` on low-equivalent 3-step traces.
-3. **Zero-latitude specifications (`Theorem_RatchetClosesEvolutionChannel`, `Theorem_P2RatchetImmune`, `Theorem_P1HasLatitude`):** The evolution channel depends on behavioral latitude in the active specification. Once monotone ratcheting reaches a deterministic non-interfering specification — proved for `P2` (`out == PublicMatches`) — every future admitted implementation has the same input-output behavior on all valid inputs. Within the pure-output model, trace non-interference then holds regardless of how triggers, meta-strategies, synthesizers, or veto gates behave, while the system can still swap between structurally distinct `P2`-verified implementations (`policy-complete-p2` recursive cons and `policy-complete-accum-p2` tail-recursive accumulator). Rolling back via the host from `P2` to `P1` restores latitude (`Theorem_P1HasLatitude`) and re-opens the channel (`[[10, 25], [10, 25]]` vs. `[[10, 25], [10]]`).
+3. **Zero-latitude specifications and maximality (`Theorem_RatchetClosesEvolutionChannel`, `Theorem_RealizableTightSpecIsMaximal`, `Theorem_P2RatchetImmune`, `Theorem_P1HasLatitude`):** The evolution channel depends on behavioral latitude in the active specification. Because `SpecImpliesNI` already entails determinism (`Lemma_SpecImpliesNI_Deterministic`), once monotone ratcheting reaches a `SpecImpliesNI` specification — proved for `P2` (`out == PublicMatches`) — every subsequent realizable strengthening is extensionally equivalent to `P2` (`Theorem_RealizableTightSpecIsMaximal`): implementation evolution remains possible, while observable specification evolution has reached its limit. Within the pure-output model, trace non-interference then holds regardless of how triggers, meta-strategies, synthesizers, or veto gates behave. `Theorem_P1HasLatitude` proves that `P1` still permits distinct answers on the same input.
 
-[`open_reflection.ts`](./open_reflection.ts) and [`tests/open_reflection.test.ts`](../../tests/open_reflection.test.ts) reproduce these results on Node 24 Workers.
+[`open_reflection.ts`](./open_reflection.ts) and [`tests/open_reflection.test.ts`](../../tests/open_reflection.test.ts) exercise these results experimentally on Node 24 Workers using a fixed five-candidate catalog: demonstrating the second-order meta-trigger leak, live swaps between structurally distinct `P2`-verified implementations (`policy-complete-p2` recursive cons and `policy-complete-accum-p2` tail-recursive accumulator) under an ungated secret-peeking trigger with identical outputs, and host rollback back to `P1` experimentally re-opening the evolution channel (`[[10, 25], [10, 25]]` vs. `[[10, 25], [10]]`).
 
 ---
 
@@ -77,7 +77,7 @@ The formal definitions and theorems are contained in three Dafny files:
 
 1. [`root.dfy`](./root.dfy) (82 lines) — `PublicTags`, `PublicValues`, `LowEq`, and root 2-safety non-interference.
 2. [`reflective_composition.dfy`](./reflective_composition.dfy) (344 lines, 34 VCs) — fixed-catalog composition theorem and trigger / veto-gate counterexamples.
-3. [`open_reflection.dfy`](./open_reflection.dfy) (685 lines, 65 VCs) — open-ended composition, second-order trigger leak, and zero-latitude specification immunity.
+3. [`open_reflection.dfy`](./open_reflection.dfy) (708 lines, 69 VCs) — open-ended composition, second-order trigger leak, and zero-latitude specification immunity & maximality.
 
 | Layer | Files | Role |
 |---|---|---|
@@ -92,6 +92,7 @@ The formal definitions and theorems are contained in three Dafny files:
 
 - **Verified by Dafny (0 assumes, 0 axioms):** the abstract trace theorems (`reflective_composition.dfy`, `open_reflection.dfy`), each candidate `query` module (`harness.dfy`), and each candidate `decideNextPolicy` trigger (`trigger_harness.dfy`).
 - **Trusted glue:** the Gen 0 `agent` shell connecting `proto:query-policy` and `proto:reflection-policy` to `cap.call("evolve", ...)` and the fixed public `shadowGate` are pinned to Gen 0 by `preBootGate` and are not lowered through LemmaScript.
+- **Negative controls:** the live evolution-leak and `P2` swap-immunity experiments deliberately disable trigger verification (`gateTrigger: false`) to demonstrate what fails without it and what `P2` prevents even without it.
 - **Modeled observations:** the theorems cover pure query outputs only; distinct extensionally equivalent implementations under `P2` may still differ in timing, memory use, or stack depth.
 
 ---
