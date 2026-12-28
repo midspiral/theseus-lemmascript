@@ -12,9 +12,24 @@ A second formal domain running on **untouched `src/`** (zero kernel edits): a re
 | **`first-match` (`P1`)** — first matching public record | **Pass** (`P1 ==> P0`, locks out `deny-all`) | **Pass** | Commits, yet over-redacts `[10, 25] -> [10]` |
 | **`complete` (`P1` → `P2`)** — byte-identical TS & proof | **Pass** (`P2 ==> P1 ==> P0`, zero over-redaction) | **Pass** | Commits; locks out `first-match` & `P1` until host `rollback()` |
 
+## Non-Interference of Reflection (`proto:reflection-policy`)
+
+Per-generation non-interference is **necessary but insufficient** for a self-modifying system: if Gen 0 (`deny-all`) and Gen 1 (`complete`) are both individually verified NI, choosing *whether* to evolve based on secret data (e.g., total record count `tags.length > 3` or secret-dependent reflection freeze) still leaks secrets across generations (`[[], []]` vs `[[], [10]]`).
+
+[reflective_composition.dfy](reflective_composition.dfy) mechanically proves (0 assumes, 0 axioms) three theorems:
+1. **Sufficiency (`Theorem_ReflectiveTraceNonInterference`):** Per-generation Policy NI + Reflection Trigger NI + Low-Observable Admission Gate ⟹ identical public outputs **and** identical generation trajectories on low-equivalent traces.
+2. **Necessity of Trigger NI (`Theorem_PerGenNI_Insufficient`):** Constructive counterexample where every policy is proved NI and the gate is low-observable, yet `|tags| > 3` breaks trace NI.
+3. **Necessity of Low-Observable Gates (`Theorem_SecretGate_Insufficient`):** Constructive counterexample where every policy *and* the trigger are proved NI, yet a secret-peeking admission gate breaks trace NI.
+
+[reflective.ts](reflective.ts) and [tests/reflective_noninterference.test.ts](../../tests/reflective_noninterference.test.ts) reproduce all three theorems on live Node 24 Workers by gating **both** `proto:query-policy` and `proto:reflection-policy` (`decideNextPolicy`, checked by [trigger_harness.dfy](trigger_harness.dfy)) on the untouched microkernel.
+
+*Trust boundary:* Dafny verifies the abstract trace composition theorem, every candidate `query` implementation, and every candidate `decideNextPolicy` trigger; the thin Gen 0 `agent` shell wiring those protocols to `cap.call("evolve", ...)` and the fixed public `shadowGate` are pinned to Gen 0 and audited as trusted host glue.
+
 ## Run
 
 ```bash
 node --test tests/noninterference.test.ts
+node --test tests/reflective_noninterference.test.ts
 node examples/noninterference/demo.ts
+node examples/noninterference/reflective.ts
 ```

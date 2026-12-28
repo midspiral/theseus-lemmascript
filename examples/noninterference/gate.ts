@@ -10,8 +10,8 @@ import type { Vessel } from "../../src/vessel.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const LEMMASCRIPT_ROOT = process.env.LEMMASCRIPT_ROOT ?? resolve(REPO_ROOT, "../LemmaScript");
-const LSC = process.env.LEMMASCRIPT_LSC ?? resolve(LEMMASCRIPT_ROOT, "tools/dist/lsc.js");
-const ROOT_DFY = resolve(__dirname, "root.dfy");
+export const LSC = process.env.LEMMASCRIPT_LSC ?? resolve(LEMMASCRIPT_ROOT, "tools/dist/lsc.js");
+export const ROOT_DFY = resolve(__dirname, "root.dfy");
 const HARNESS_DFY = resolve(__dirname, "harness.dfy");
 
 export const ROOT_SPEC_DFY = `
@@ -35,7 +35,7 @@ export const ROOT_SPEC_DFY = `
   }
 `;
 
-function resolveDafnyBin(): string {
+export function resolveDafnyBin(): string {
   if (process.env.DAFNY_BIN) return process.env.DAFNY_BIN;
   const r = spawnSync("/bin/sh", ["-c", "command -v dafny"], { encoding: "utf8" });
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : "dafny";
@@ -89,7 +89,17 @@ function balancedBraces(s: string): boolean {
   return d === 0;
 }
 
-function auditDfy(src: string, isSpec: boolean): GateResult {
+export function auditCandidateTs(sourceTs: string): GateResult {
+  if (!sourceTs.includes("//@ backend dafny")) return { ok: false, error: "Missing `//@ backend dafny`" };
+  const tsCode = stripTs(sourceTs);
+  for (const [re, label] of FORBIDDEN_TS) {
+    if (re.test(tsCode)) return { ok: false, error: `Forbidden TS: ${label}` };
+  }
+  if (/^(export\s+)?(let|var)\s+/m.test(tsCode)) return { ok: false, error: "Top-level mutable let/var forbidden" };
+  return { ok: true };
+}
+
+export function auditDfy(src: string, isSpec: boolean): GateResult {
   const s = stripDfy(src);
   if (!s.ok) return { ok: false, error: s.error };
   if (isSpec && !balancedBraces(s.clean)) return { ok: false, error: "Unbalanced braces in specDfy" };
@@ -112,16 +122,8 @@ export function verifyQueryCandidate(
   const timeoutMs = options.timeoutMs ?? 60_000;
   const vLimit = options.verificationTimeLimitSec ?? 20;
 
-  if (!input.sourceTs.includes("//@ backend dafny")) {
-    return { ok: false, stage: "audit_ts", error: "Missing `//@ backend dafny`", durationMs: Date.now() - start };
-  }
-  const tsCode = stripTs(input.sourceTs);
-  for (const [re, label] of FORBIDDEN_TS) {
-    if (re.test(tsCode)) return { ok: false, stage: "audit_ts", error: `Forbidden TS: ${label}`, durationMs: Date.now() - start };
-  }
-  if (/^(export\s+)?(let|var)\s+/m.test(tsCode)) {
-    return { ok: false, stage: "audit_ts", error: "Top-level mutable let/var forbidden", durationMs: Date.now() - start };
-  }
+  const tsAudit = auditCandidateTs(input.sourceTs);
+  if (!tsAudit.ok) return { ok: false, stage: "audit_ts", error: tsAudit.error, durationMs: Date.now() - start };
 
   for (const [stage, res] of [
     ["audit_spec", auditDfy(input.prevSpecDfy, true)],

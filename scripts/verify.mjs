@@ -172,6 +172,10 @@ const stages = {
   noninterference() {
     run("node", ["--test", "tests/noninterference.test.ts"]);
   },
+
+  "reflective-ni"() {
+    run("node", ["--test", "tests/reflective_noninterference.test.ts"]);
+  },
 };
 
 const cmd = process.argv[2] ?? "all";
@@ -183,9 +187,10 @@ if (cmd === "all") {
   stages.core();
   stages.allocator();
   stages.noninterference();
+  stages["reflective-ni"]();
 } else if (cmd in stages) {
   stages[cmd]();
 } else {
-  console.error(`Unknown stage "${cmd}". Valid: typecheck, dafny, quint, tlc, mutate, mbt, core, allocator, noninterference, all`);
+  console.error(`Unknown stage "${cmd}". Valid: typecheck, dafny, quint, tlc, mutate, mbt, core, allocator, noninterference, reflective-ni, all`);
   process.exit(1);
 }

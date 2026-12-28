@@ -116,6 +116,10 @@ jobs:
         working-directory: theseus-lemmascript
         run: npm run test:noninterference
 
+      - name: Reflective non-interference composition & live Worker suite
+        working-directory: theseus-lemmascript
+        run: npm run test:reflective-ni
+
       - name: Self-reflective demo smoke test
         working-directory: theseus-lemmascript
         run: npm run demo
