@@ -112,6 +112,18 @@ jobs:
         working-directory: theseus-lemmascript
         run: npm run test:allocator
 
+      - name: Proof-carrying non-interference suite
+        working-directory: theseus-lemmascript
+        run: npm run test:noninterference
+
+      - name: Reflective non-interference composition & live Worker suite
+        working-directory: theseus-lemmascript
+        run: npm run test:reflective-ni
+
+      - name: Open-ended reflective NI & ratchet immunity suite
+        working-directory: theseus-lemmascript
+        run: npm run test:open-reflection
+
       - name: Self-reflective demo smoke test
         working-directory: theseus-lemmascript
         run: npm run demo

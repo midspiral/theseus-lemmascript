@@ -30,10 +30,12 @@ Its architecture stands on five concepts — independent of LLMs or any specific
 | | [`examples/allocator/proof-gate.ts`](./examples/allocator/proof-gate.ts) | 339 | Application `preBootGate` (export binding, Gen 0 shell pinning, spec isolation/brace-balance audit, `lsc gen`/`gen-check`, `dafny verify --verify-included-files`) + `shadowGate` (empirical fairness). |
 | | [`examples/allocator/candidates.ts`](./examples/allocator/candidates.ts) | 774 | Specs (`P0 -> P1 -> P2` + adversarial specs), Gen 0 greedy, 2×2 controls (`zeros`, non-monotonic hybrid `< 6`, smuggler, broken helper), LLM-authored `equal-share-v3`, and discrete `water-fill` (byte-identical across `P1` & `P2`). |
 | | [`examples/allocator/demo.ts`](./examples/allocator/demo.ts) | 256 | Deterministic demo (no LLM): implementation reflection under `P0`, waste-triggered spec ratchet `P0 -> P1`, pure spec tightening `P1 -> P2` (zero code change), anti-downgrade, and host rollback. |
+| **Secondary Example** | [`examples/noninterference/`](./examples/noninterference/README.md) | 3,369 | Proof-carrying **2-safety Non-Interference** (`proto:query-policy`) + **Reflective Non-Interference** (`proto:reflection-policy`): Dafny composition & Ratchet Immunity proofs (**34 + 69 VCs**, 0 assumes) and live Worker reproductions on untouched `src/`. |
 | **Verification** | [`tests/core.test.ts`](./tests/core.test.ts) | 468 | 9 core runtime, concurrency & security tests. |
 | | [`tests/kernel_mbt.test.ts`](./tests/kernel_mbt.test.ts) | 425 | Live Quint MBT conformance against real Node 24 Workers (40 traces, 991 steps, origin-bound swaps & live `cell.set` probes). |
 | | [`tests/allocator.test.ts`](./tests/allocator.test.ts) | 223 | End-to-end 2×2 matrix, export-binding & shell-pinning security, `P0 -> P1 -> P2` ratchet, anti-downgrade, and host rollback. |
-| | [`scripts/verify.mjs`](./scripts/verify.mjs) | 186 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`). |
+| | [`tests/noninterference.test.ts`](./tests/noninterference.test.ts) + [`reflective_noninterference.test.ts`](./tests/reflective_noninterference.test.ts) + [`open_reflection.test.ts`](./tests/open_reflection.test.ts) | 491 | Per-generation NI, dual-protocol evolution-channel leaks, veto-gate counterexample, meta-trigger leak, `P2` swap immunity & rollback re-opening. |
+| | [`scripts/verify.mjs`](./scripts/verify.mjs) | 201 | Single verification runner (`typecheck`, `dafny`, `quint`, `tlc`, `mutate`, `mbt`, `core`, `allocator`, `noninterference`, `reflective-ni`, `open-reflection`). |
 | **Live LLM Experiments** *(optional)* | [`experiments/llm-ratchet/`](./experiments/llm-ratchet/README.md) | 762 + 4 trials | Optional OpenAI `/v1/responses` runner (`live-ratchet.ts`) + 4 verbatim recorded trials (`P0 -> P1_LLM -> P2_LLM`); outside the core audit and not required by `npm run verify` or `npm run demo`. |
 
 **Core runtime (`src/` excluding generated contracts):** 1,577 lines across 4 files.
@@ -102,11 +104,23 @@ The punchline happens between **`P1` and `P2`**, where **`water-fill` has byte-i
 | *Identical* `water-fill` back under `P1` | **Rejected** (`preBootGate`, 0 Workers booted) | Downgrade: `P1` does not imply active `P2` |
 | Host `rollback()` to `P1`, then resubmit `P1` | **Accepted** | Only the host operator can step back to an earlier spec (still anchored to Root `P0`) |
 
-*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. See Section 4 below for live LLM trials where the model discovers and formalizes the missing specifications itself.)*
+*(No LLM runs during this deterministic demo; the host seeds candidate repertoires in Session 1 state and initiates `P2` tightening explicitly to exercise the metalevel mechanism. See Section 5 below for live LLM trials where the model discovers and formalizes the missing specifications itself.)*
 
 ---
 
-## 4. Live LLM Specification-Discovery Experiments
+## 4. Secondary Example: Non-Interference and Reflective Non-Interference
+
+Running on untouched `src/`, [`examples/noninterference/`](./examples/noninterference/README.md) applies Theseus to 2-safety non-interference for a record-query policy (`proto:query-policy`) and self-modification trigger (`proto:reflection-policy`):
+
+- **Per-generation 2-safety NI and ratcheting (`P0 -> P1 -> P2`):** Two relational leaks (`leak-secret-lockdown`, `leak-bounded-scan`) pass all empirical utility probes and their pointwise proofs, yet fail `RootObligation.Relational` at `preBootGate` before any Worker boots. Confidentiality stays fixed at `P0` while utility ratchets from `P0` to `P2`.
+- **Trace-level reflective NI ([`reflective_composition.dfy`](./examples/noninterference/reflective_composition.dfy), 34 verified, 0 errors):** Proves that per-generation policy NI, trigger NI, and low-observable admission gates suffice for trace non-interference over a fixed catalog, and gives counterexamples showing neither trigger NI nor low-observable gates can be dropped in general (even a veto-only gate can transmit a transient secret via *when* evolution is deferred).
+- **Open-ended reflection and specification latitude ([`open_reflection.dfy`](./examples/noninterference/open_reflection.dfy), 69 verified, 0 errors):** Generalizes to arbitrary synthesized `(policy, spec, strategy)` states under extensional equivalence, demonstrates a second-order leak across individually verified triggers, and proves that a deterministic NI specification (`P2`) eliminates output-level evolution channels and is maximal among realizable strengthenings while still allowing live swaps between structurally distinct implementations (`policy-complete-p2` ↔ `policy-complete-accum-p2`). Host `rollback()` to `P1` experimentally re-opens the channel.
+
+See [`examples/noninterference/README.md`](./examples/noninterference/README.md) for the model, counterexample tables, and reading guide.
+
+---
+
+## 5. Live LLM Specification-Discovery Experiments
 
 > *For requests `[1, 1, 10]`, reducing the budget by one unit cost the last requester seven. Both outputs satisfied the rule the model had just written.*
 
@@ -122,12 +136,12 @@ Combining immutable Root Resource Monotonicity (`P0`) with the discovered Work C
 
 ---
 
-## 5. Verification Summary & Quick Start
+## 6. Verification Summary & Quick Start
 
 Requires Node.js 24+, Dafny 4.11+, Quint 0.32+, and sibling checkouts of `../LemmaScript` and `../lemmascript-quint` (or `LEMMASCRIPT_ROOT` / `LEMMASCRIPT_QUINT_ROOT`).
 
 ```bash
-npm run verify       # typecheck + Dafny (68 VCs) + Quint (+ 3 negative controls) + live MBT + core tests + allocator suite
+npm run verify       # typecheck + Dafny (68 VCs) + Quint (+ 3 negative controls) + live MBT + core + allocator + non-interference suites
 npm run demo         # run the unified allocator & specification-ratcheting demo (P0 -> P1 -> P2)
 npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (requires Java)
 ```
@@ -141,10 +155,13 @@ npm run verify:tlc   # exhaustive TLC model checking + 3 TLC negative controls (
 | `npm run test:mbt` | Live Quint MBT driving real Node 24 Workers (origin-bound swaps + `cell.set`) | **40 traces, 991 steps, 55 live `cell.set` probes** |
 | `npm run test:core` | Pre-boot, TOCTOU, shutdown, concurrent/failed boot, clone errors, stale/aborted origin, RCU | **9/9 passed** |
 | `npm run test:allocator` | Real `lsc` + Dafny `--verify-included-files` + Node 24 Workers (2×2 matrix, `P0 -> P1 -> P2` ratchet, rollback) | Passed |
+| `npm run test:noninterference` | 2-safety Non-Interference, side-channel leaks, `P0 -> P1 -> P2` ratchet & rollback | Passed |
+| `npm run test:reflective-ni` | `reflective_composition.dfy` (**34 verified, 0 errors**) + dual-protocol live Worker evolution-leak & veto-gate tests | **2/2 passed** |
+| `npm run test:open-reflection` | `open_reflection.dfy` (**69 verified, 0 errors**) + live meta-trigger leak, `P2` swap immunity & rollback re-opening | **2/2 passed** |
 
 ---
 
-## 6. Trusted Computing Base (TCB)
+## 7. Trusted Computing Base (TCB)
 
 Running the exact verified TypeScript in Node 24 eliminates manual JS↔Dafny porting drift, **not** the translation gap. The TCB includes:
 - **LemmaScript's translation and modeling assumptions (`lsc gen` / `lsc gen-check`):** LemmaScript verifies a value-oriented mathematical model (e.g., unbounded `int` and immutable values) rather than full ECMAScript/IEEE-754 semantics — see [LemmaScript `MODEL.md`](https://github.com/midspiral/LemmaScript/blob/main/MODEL.md) for the exact discrepancies and ongoing limitations.
