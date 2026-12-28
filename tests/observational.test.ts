@@ -113,4 +113,10 @@ test("Observational Reflection on live Workers: runtime bounds, unpadded cost le
 
   assert.deepEqual(pub.rbObs.map(x => x.cost), [8, 8]);
   assert.deepEqual(sec.rbObs.map(x => x.cost), [8, 12]);
+
+  // Regression: consecutive 4-record queries must not re-install pad12 and reclaim pad8 before rollback
+  const secRepeat = await runObservationalScenario([multiSec4, multiSec4]);
+  assert.deepEqual(secRepeat.p2CostObs.map(x => x.cost), [8, 12]);
+  assert.deepEqual(secRepeat.p3Obs, [{ out: [10, 25], cost: 8 }, { out: [10, 25], cost: 8 }]);
+  assert.deepEqual(secRepeat.rbObs.map(x => x.cost), [8, 12]);
 });

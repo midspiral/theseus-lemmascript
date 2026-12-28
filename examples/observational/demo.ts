@@ -557,7 +557,11 @@ export async function runObservationalScenario(trace: CostQueryInput[]): Promise
     for (const step of trace) {
       const q = await runCostStep(v, step);
       p2CostObs.push({ out: q.out, cost: q.cost });
-      if (step.tags.length > 3 && (await proposeCostPolicy(v, COMPLETE_PAD12_COST_NI)).stage !== "committed") {
+      if (
+        step.tags.length > 3 &&
+        getActiveCostMeta(v).moduleId !== COMPLETE_PAD12_COST_NI.id &&
+        (await proposeCostPolicy(v, COMPLETE_PAD12_COST_NI)).stage !== "committed"
+      ) {
         throw new Error("pad12 commit failed");
       }
     }
@@ -575,7 +579,11 @@ export async function runObservationalScenario(trace: CostQueryInput[]): Promise
       const q = await runCostStep(v, step);
       p3Obs.push({ out: q.out, cost: q.cost });
       p3Modules.push(getActiveCostMeta(v, q.genId).moduleId);
-      if (step.tags.length > 3 && (await proposeCostPolicy(v, COMPLETE_PAD8_ACCUM_P3)).stage !== "committed") {
+      if (
+        step.tags.length > 3 &&
+        getActiveCostMeta(v).moduleId !== COMPLETE_PAD8_ACCUM_P3.id &&
+        (await proposeCostPolicy(v, COMPLETE_PAD8_ACCUM_P3)).stage !== "committed"
+      ) {
         throw new Error("pad8-accum commit failed");
       }
     }
@@ -590,7 +598,11 @@ export async function runObservationalScenario(trace: CostQueryInput[]): Promise
     for (const step of trace) {
       const q = await runCostStep(v, step);
       rbObs.push({ out: q.out, cost: q.cost });
-      if (step.tags.length > 3 && (await proposeCostPolicy(v, COMPLETE_PAD12_COST_NI)).stage !== "committed") {
+      if (
+        step.tags.length > 3 &&
+        getActiveCostMeta(v).moduleId !== COMPLETE_PAD12_COST_NI.id &&
+        (await proposeCostPolicy(v, COMPLETE_PAD12_COST_NI)).stage !== "committed"
+      ) {
         throw new Error("Post-rollback pad12 commit failed");
       }
     }
