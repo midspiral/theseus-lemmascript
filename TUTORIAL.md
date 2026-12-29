@@ -97,7 +97,7 @@ To attach proof-carrying obligations to a new protocol `proto:my-policy` **witho
    - locates the `proto:my-policy` contributor in `blueprint.contributions`,
    - checks `contrib.exportName` matches the exact function proved in `harness.dfy`,
    - extracts `mod.source` (`lang: "ts"`), `mod.meta?.specDfy`, and `mod.meta?.proofDfy` (reading `PrevSpec` from `vessel.getBlueprint(vessel.getActiveGenId())`),
-   - runs `lsc gen`, `lsc gen-check`, axiom/purity/brace-balance audits, and `dafny verify --verify-included-files harness.dfy`.
+   - runs `lsc gen`, `lsc gen-check`, axiom/purity/brace-balance audits, `dafny verify --verify-included-files harness.dfy`, and `dafny audit` over every file (it skips included ones).
 3. Supply a `shadowGate` for empirical / performance / utility checks that live outside formal soundness.
 
 ---

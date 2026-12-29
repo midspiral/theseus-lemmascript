@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import type { Blueprint, GateResult, VesselOptions } from "../../src/types.ts";
 import type { Vessel } from "../../src/vessel.ts";
+import { auditAxiomFree, stripComments } from "../dafny-audit.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
@@ -64,27 +65,6 @@ const FORBIDDEN_SPEC_EXTRA: Array<[RegExp, string]> = [
   [/\b(class|trait|method|newtype|abstract|refines|extends)\b/, "imperative/module construct in specDfy"],
 ];
 
-function stripTsComments(src: string): string {
-  return src
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .split("\n")
-    .map(l => {
-      const i = l.indexOf("//");
-      return i >= 0 && l.slice(i, i + 3) !== "//@" ? l.slice(0, i) : l;
-    })
-    .join("\n");
-}
-
-function stripDfy(src: string): { ok: true; clean: string } | { ok: false; error: string } {
-  if (/@"/.test(src)) return { ok: false, error: "Verbatim @\"...\" strings forbidden in candidate Dafny" };
-  const clean = src
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/\/\/.*$/gm, "")
-    .replace(/"(?:\\.|[^"\\])*"/g, "\"\"")
-    .replace(/'(?:\\.|[^'\\])*'/g, "''");
-  return { ok: true, clean };
-}
-
 function balancedBraces(clean: string): boolean {
   let depth = 0;
   for (const ch of clean) {
@@ -95,7 +75,7 @@ function balancedBraces(clean: string): boolean {
 }
 
 function auditSpecDfy(specDfy: string): GateResult {
-  const s = stripDfy(specDfy);
+  const s = stripComments(specDfy, "dafny");
   if (!s.ok) return { ok: false, error: s.error };
   if (!balancedBraces(s.clean)) return { ok: false, error: "Unbalanced braces in specDfy (module-escape guard)" };
   for (const [re, label] of [...FORBIDDEN_DFY, ...FORBIDDEN_SPEC_EXTRA]) {
@@ -105,7 +85,7 @@ function auditSpecDfy(specDfy: string): GateResult {
 }
 
 function auditProofDfy(proofDfy: string): GateResult {
-  const s = stripDfy(proofDfy);
+  const s = stripComments(proofDfy, "dafny");
   if (!s.ok) return { ok: false, error: s.error };
   for (const [re, label] of FORBIDDEN_DFY) {
     if (re.test(s.clean)) return { ok: false, error: `Forbidden Dafny construct: ${label}` };
@@ -132,7 +112,9 @@ export function verifyAllocatorCandidate(
   if (!input.sourceTs.includes("//@ backend dafny")) {
     return { ok: false, stage: "audit_ts", error: "Missing `//@ backend dafny`", durationMs: Date.now() - start };
   }
-  const tsCode = stripTsComments(input.sourceTs);
+  const ts = stripComments(input.sourceTs, "ts");
+  if (!ts.ok) return { ok: false, stage: "audit_ts", error: ts.error, durationMs: Date.now() - start };
+  const tsCode = ts.clean;
   for (const [re, label] of FORBIDDEN_TS) {
     if (re.test(tsCode)) {
       return { ok: false, stage: "audit_ts", error: `Forbidden TS construct: ${label}`, durationMs: Date.now() - start };
@@ -214,6 +196,12 @@ export function verifyAllocatorCandidate(
         durationMs: Date.now() - start,
       };
     }
+    const axiomErr = auditAxiomFree(
+      resolveDafnyBin(),
+      ["root.dfy", "prev_spec.dfy", "next_spec.dfy", "candidate.dfy", "harness.dfy"],
+      { cwd: dir, timeoutMs },
+    );
+    if (axiomErr) return { ok: false, stage: "audit_dfy", error: axiomErr, durationMs: Date.now() - start };
     return { ok: true, durationMs: Date.now() - start };
   } finally {
     rmSync(dir, { recursive: true, force: true });

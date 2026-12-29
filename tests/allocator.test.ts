@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { Vessel } from "../src/vessel.ts";
+import { auditAxiomFree, stripComments } from "../examples/dafny-audit.ts";
+import { resolveDafnyBin } from "../examples/noninterference/gate.ts";
 import {
   ALL_ZEROS,
   AXIOM_SMUGGLER,
@@ -22,7 +28,51 @@ import {
   createAllocatorPreBootGate,
   createAllocatorShadowGate,
   getActiveSpecMeta,
+  verifyAllocatorCandidate,
 } from "../examples/allocator/proof-gate.ts";
+
+test("Axiom audit: comments and strings cannot hide trust escapes, in proofDfy or specDfy", () => {
+  const strip = (s: string) => {
+    const x = stripComments(s, "dafny");
+    return x.ok ? x.clean : `ERR ${x.error}`;
+  };
+  assert.match(strip("// /*\nlemma {:axiom} L()\n// */"), /axiom/, "line comment must not open a block comment");
+  assert.match(strip('const a := "/*"\nassume false;\nconst b := "*/"'), /assume/, "string must not open a block comment");
+  assert.match(strip("var c := '\"'; assume false; var d := '\"';"), /assume/, "char literal must not open a string");
+  assert.match(strip("/* a /* b */ assume */ var xs' := 1; axiom"), /^\s+var xs' := 1; axiom$/, "block comments nest");
+  assert.doesNotMatch(strip('/* assume */ // axiom\nvar s := "assume";'), /assume|axiom/);
+  assert.match(strip("/* open"), /^ERR/);
+  assert.match(strip('var s := "open'), /^ERR/);
+
+  // An axiom hidden in the candidate's SPEC (which `lsc gen-check` never sees) must be rejected.
+  const nextSpecDfy = `${HYBRID_NON_MONOTONIC.spec.specDfy}\n// /*\nlemma {:axiom} Cheat() ensures false\n// */\n`;
+  const proofDfy = HYBRID_NON_MONOTONIC.proofDfy.replace(/\{\}\n$/, "{ NextSpec.Cheat(); }\n");
+  assert.notEqual(proofDfy, HYBRID_NON_MONOTONIC.proofDfy);
+  const res = verifyAllocatorCandidate({
+    prevSpecDfy: HYBRID_NON_MONOTONIC.spec.specDfy,
+    nextSpecDfy,
+    sourceTs: HYBRID_NON_MONOTONIC.sourceTs,
+    proofDfy,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.stage, "audit_spec");
+
+  // Backstop, independent of the text audit: Dafny reports the axiom when given every file.
+  const dir = mkdtempSync(join(tmpdir(), "theseus-audit-"));
+  try {
+    const opts = { cwd: dir, timeoutMs: 60_000 };
+    writeFileSync(join(dir, "spec.dfy"), "lemma {:axiom} Cheat() ensures false\n");
+    writeFileSync(join(dir, "main.dfy"), 'include "spec.dfy"\nlemma L() ensures 1 == 2 { Cheat(); }\n');
+    assert.match(auditAxiomFree(resolveDafnyBin(), ["spec.dfy", "main.dfy"], opts) ?? "", /Cheat/);
+    writeFileSync(join(dir, "clean.dfy"), "lemma L() ensures 1 + 1 == 2 {}\n");
+    assert.equal(auditAxiomFree(resolveDafnyBin(), ["clean.dfy"], opts), null);
+    assert.ok(auditAxiomFree(resolveDafnyBin(), ["missing.dfy"], opts));
+    assert.ok(auditAxiomFree(resolveDafnyBin(), [], opts));
+    assert.deepEqual(readdirSync(dir).sort(), ["clean.dfy", "main.dfy", "spec.dfy"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("Consolidated Allocator & Specification Ratchet (P0 -> P1 -> P2): 2x2 matrix, security, byte-identical tightening, anti-downgrade, and host rollback", async () => {
   // Confirm P1 and P2 carry byte-identical TypeScript AND Dafny proofs (only the spec tightens!)

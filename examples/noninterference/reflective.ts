@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { EVOLVE_CAP, type Blueprint, type GateResult, type VesselOptions } from "../../src/types.ts";
 import { Vessel } from "../../src/vessel.ts";
+import { auditAxiomFree } from "../dafny-audit.ts";
 import {
   COMPLETE_QUERY_P2,
   FIRST_PUBLIC_MATCH_P1,
@@ -89,6 +90,11 @@ export function verifyTriggerCandidate(
     if (dafny.error || dafny.status !== 0 || !/\b0 errors\b/.test(out)) {
       return { ok: false, stage: "dafny_verify", error: dafny.error ? dafny.error.message : out, durationMs: Date.now() - start };
     }
+    const axiomErr = auditAxiomFree(resolveDafnyBin(), ["root.dfy", "candidate.dfy", "trigger_harness.dfy"], {
+      cwd: dir,
+      timeoutMs,
+    });
+    if (axiomErr) return { ok: false, stage: "audit_dfy", error: axiomErr, durationMs: Date.now() - start };
     return { ok: true, durationMs: Date.now() - start };
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -86,6 +86,18 @@ test("Proof-Carrying Non-Interference (P0 -> P1 -> P2): side-channel leaks pass 
       assert.equal(vessel.getGen(r.genId!)?.preBootPassed, false);
     }
 
+    // Same leak with its proof discharged by an axiom hidden in the candidate spec
+    const smuggled = await propose({
+      ...LEAK_SECRET_LOCKDOWN,
+      spec: {
+        ...LEAK_SECRET_LOCKDOWN.spec,
+        specDfy: `${LEAK_SECRET_LOCKDOWN.spec.specDfy}\n// /*\nlemma {:axiom} Cheat() ensures false\n// */\n`,
+      },
+      proofDfy: LEAK_SECRET_LOCKDOWN.proofDfy.replace(/\{\}\n$/, "{ NextSpec.Cheat(); }\n"),
+    });
+    assert.equal(smuggled.stage, "rejected_preboot");
+    assert.match(smuggled.reason ?? "", /audit_spec/);
+
     // Gen 0 deny-all passes P0 formally, fails empirical shadowGate when re-proposed
     const denyRes = await propose(GEN0_DENY_ALL);
     assert.equal(denyRes.stage, "rejected_shadow");
